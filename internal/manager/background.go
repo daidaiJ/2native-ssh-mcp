@@ -108,22 +108,6 @@ func (m *Manager) OpenSessionWithOptions(ctx context.Context, sessionName, conne
 		return nil, newToolError(CodeCommandValidationFailed,
 			"cmdString is required when background is true", false)
 	}
-	m.mu.Lock()
-	ns := m.sessions[sessionName]
-	if ns != nil && ns.background {
-		if ns.bgRunning {
-			out := m.sessionInfoLocked(ns)
-			m.mu.Unlock()
-			return out, nil
-		}
-		// Finished job: refuse to restart it, otherwise the starter would
-		// truncate the old log and the finished output would be lost.
-		logPath := ns.bgLogPath
-		m.mu.Unlock()
-		return nil, newToolError(CodeCommandValidationFailed,
-			fmt.Sprintf("session %q already exists (finished); close it first or read logPath=%s", sessionName, logPath), false)
-	}
-	m.mu.Unlock()
 	return m.startBackgroundCommand(ctx, sessionName, opts)
 }
 
@@ -187,10 +171,26 @@ func (m *Manager) openOrReuseSession(ctx context.Context, sessionName, connectio
 	// One-time random suffix shared by the five files, so a predictable
 	// /tmp path cannot be symlink-preempted by another user.
 	ns.bgLogPath, ns.bgPIDPath, ns.bgExitPath, ns.bgHeadPath, ns.bgDropPath = bgPaths(sessionName)
+
+	// The existence check above ran before dialing and creating the shell.
+	// Another open with the same name may have won that race meanwhile; in
+	// that case reuse it and close the shell we just created instead of
+	// overwriting the map entry and leaking this channel.
+	if existing, installed := m.installSessionIfAbsent(ns); !installed {
+		sh.close()
+		if _, err := m.ensureShell(ctx, existing); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		info := m.sessionInfoLocked(existing)
+		m.mu.Unlock()
+		return info, nil
+	}
+	// Arm the idle timer only after the session is published: a losing
+	// opener must not leave a timer that can expire the winner.
 	ns.resetIdleTimer(m)
 
 	m.mu.Lock()
-	m.sessions[sessionName] = ns
 	info := m.sessionInfoLocked(ns)
 	m.mu.Unlock()
 
@@ -205,18 +205,69 @@ func (m *Manager) openOrReuseSession(ctx context.Context, sessionName, connectio
 	return info, nil
 }
 
+// installSessionIfAbsent publishes ns under its name exactly once. The loser
+// of a concurrent open gets the winning session; the caller closes its own
+// shell channel.
+func (m *Manager) installSessionIfAbsent(ns *namedSession) (*namedSession, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.sessions[ns.name]; ok {
+		return existing, false
+	}
+	m.sessions[ns.name] = ns
+	return nil, true
+}
+
+// beginBackgroundStart serializes a background start with close and with
+// another start. On success it returns ns with bgOpMu held and the caller
+// must unlock it. When the session already has a running job, it returns that
+// session's info and no lock; a finished job is an error.
+func (m *Manager) beginBackgroundStart(sessionName string) (*namedSession, *SessionInfo, error) {
+	m.mu.Lock()
+	ns := m.sessions[sessionName]
+	m.mu.Unlock()
+	if ns == nil {
+		return nil, nil, newToolError(CodeCommandValidationFailed,
+			fmt.Sprintf("session %q not found", sessionName), false)
+	}
+	if !m.lockSessionBackgroundOp(ns) {
+		return nil, nil, newToolError(CodeCommandValidationFailed,
+			fmt.Sprintf("session %q not found", sessionName), false)
+	}
+	m.mu.Lock()
+	if ns.background {
+		if ns.bgRunning {
+			out := m.sessionInfoLocked(ns)
+			m.mu.Unlock()
+			ns.bgOpMu.Unlock()
+			return nil, out, nil
+		}
+		// Finished job: refuse to restart it, otherwise the starter would
+		// truncate the old log and the finished output would be lost.
+		logPath := ns.bgLogPath
+		m.mu.Unlock()
+		ns.bgOpMu.Unlock()
+		return nil, nil, newToolError(CodeCommandValidationFailed,
+			fmt.Sprintf("session %q already exists (finished); close it first or read logPath=%s", sessionName, logPath), false)
+	}
+	m.mu.Unlock()
+	return ns, nil, nil
+}
+
 // startBackgroundCommand launches a command fully detached from the SSH
 // channel: a fresh no-PTY exec runs a starter that setsid's the job into a
 // new session with stdio redirected to a remote log, then exits. The job
 // survives connection drops; read/stop re-attach via fresh exec channels.
 func (m *Manager) startBackgroundCommand(ctx context.Context, sessionName string, opts SessionOpenOptions) (*SessionInfo, error) {
-	m.mu.Lock()
-	ns, ok := m.sessions[sessionName]
-	m.mu.Unlock()
-	if !ok {
-		return nil, newToolError(CodeCommandValidationFailed,
-			fmt.Sprintf("session %q not found", sessionName), false)
+	ns, existing, err := m.beginBackgroundStart(sessionName)
+	if err != nil {
+		return nil, err
 	}
+	if existing != nil {
+		return existing, nil
+	}
+	defer ns.bgOpMu.Unlock()
+
 	m.beginOp(ns.connectionKey)
 	defer m.endOp(ns.connectionKey)
 

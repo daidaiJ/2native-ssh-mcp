@@ -169,5 +169,13 @@ func appendNote(res *mcp.CallToolResult, note string) *mcp.CallToolResult {
 // returning (proceed, note, approval-outcome, decline-result).
 func wrapWithGate(ctx context.Context, srv *server.MCPServer, m *manager.Manager, sessionName, connectionName, cmdString string) (bool, string, string, *mcp.CallToolResult) {
 	cfg := m.ConfigFor(sessionName, connectionName)
+	if cfg == nil {
+		// A session that does not exist yet (session action=open with a new
+		// name, or execute-command background with a new name) cannot resolve
+		// through the session map. Resolve the target connection directly so
+		// the policy check still sees its approval mode before the session is
+		// created.
+		cfg = m.ConfigFor("", connectionName)
+	}
 	return approvalGate(ctx, srv, cfg, cmdString)
 }

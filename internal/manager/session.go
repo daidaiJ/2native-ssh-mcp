@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"2native-ssh-mcp/internal/config"
@@ -91,6 +92,10 @@ type namedSession struct {
 	// orphaned is true when a close could not confirm the remote background
 	// job stopped; the session is kept in the map until a close succeeds.
 	orphaned bool
+	// bgOpMu serializes a background start with close: two starts must not
+	// launch two jobs, and close must not delete the session mid-launch.
+	// Acquired before m.mu; never take m.mu first and then wait on this lock.
+	bgOpMu sync.Mutex
 }
 
 // OpenSession creates a named interactive session on an exec-mode connection.
@@ -214,10 +219,19 @@ func (m *Manager) RunInSession(ctx context.Context, sessionName, cmdString, dire
 func (m *Manager) CloseSession(ctx context.Context, sessionName string) error {
 	m.mu.Lock()
 	ns, ok := m.sessions[sessionName]
+	m.mu.Unlock()
 	if !ok {
-		m.mu.Unlock()
 		return nil
 	}
+	// Wait for an in-flight background start before stopping/deleting; if
+	// another close already removed this session while we waited, there is
+	// nothing left to do.
+	if !m.lockSessionBackgroundOp(ns) {
+		return nil
+	}
+	defer ns.bgOpMu.Unlock()
+
+	m.mu.Lock()
 	ns.idleGen++ // invalidate any in-flight expire callback
 	if ns.idleTimer != nil {
 		ns.idleTimer.Stop()
@@ -245,6 +259,22 @@ func (m *Manager) CloseSession(ctx context.Context, sessionName string) error {
 	}
 	m.recordSessionEvent(ns.connectionKey, sessionName, "close")
 	return nil
+}
+
+// lockSessionBackgroundOp takes ns.bgOpMu and verifies ns is still the
+// session stored under its name. It returns false (with the lock released)
+// when a concurrent close already removed it. Callers that receive true must
+// unlock ns.bgOpMu themselves.
+func (m *Manager) lockSessionBackgroundOp(ns *namedSession) bool {
+	ns.bgOpMu.Lock()
+	m.mu.Lock()
+	current := m.sessions[ns.name]
+	m.mu.Unlock()
+	if current != ns {
+		ns.bgOpMu.Unlock()
+		return false
+	}
+	return true
 }
 
 // ListSessions returns all active named sessions.

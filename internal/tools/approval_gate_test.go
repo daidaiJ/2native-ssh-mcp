@@ -84,6 +84,44 @@ func TestGateFailOpenWithoutSession(t *testing.T) {
 	}
 }
 
+// A session that has not been opened yet must still gate through the target
+// connection's approval mode. ConfigFor("new-session", ...) intentionally
+// returns nil for an unknown session, so wrapWithGate has to resolve the
+// connection directly instead of treating the call as auto.
+func TestWrapWithGateResolvesNewSessionConnection(t *testing.T) {
+	m, err := manager.New(map[string]*config.SSHConfig{
+		"prod":    {Name: "prod", Host: "h", Username: "u", Port: 22, ApprovalMode: config.ApprovalModeAskDestructive},
+		"default": {Name: "default", Host: "h2", Username: "u", Port: 22, ApprovalMode: config.ApprovalModeAskDestructive},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name           string
+		connectionName string
+		wantConnection string
+	}{
+		{name: "explicit connection", connectionName: "prod", wantConnection: `"prod"`},
+		{name: "default connection", connectionName: "", wantConnection: `"default"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := server.NewMCPServer("test", "1.0.0", server.WithElicitation())
+			proceed, note, outcome, decline := wrapWithGate(
+				context.Background(), srv, m, "new-session", tt.connectionName, "rm -rf /tmp/build")
+			if !proceed || decline != nil {
+				t.Fatalf("fail-open must proceed without a decline result, got proceed=%v decline=%v", proceed, decline)
+			}
+			if outcome != manager.ApprovalFailOpen {
+				t.Fatalf("new session must be gated by the target connection, got outcome %q", outcome)
+			}
+			if !contains(note, "does not support MCP elicitation") || !contains(note, tt.wantConnection) {
+				t.Fatalf("note must name the resolved connection and the reason, got %q", note)
+			}
+		})
+	}
+}
+
 func TestGateFailOpenOnTransportError(t *testing.T) {
 	s := &mockApprovalSession{sessionID: "s1", err: context.DeadlineExceeded}
 	proceed, note, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")

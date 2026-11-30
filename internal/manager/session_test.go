@@ -2,6 +2,8 @@ package manager
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +54,42 @@ func addSession(m *Manager, ns *namedSession) {
 	m.mu.Lock()
 	m.sessions[ns.name] = ns
 	m.mu.Unlock()
+}
+
+// Concurrent opens for the same new name must publish exactly one session;
+// every loser has to close the shell it created.
+func TestInstallSessionIfAbsentKeepsOneWinner(t *testing.T) {
+	m := newIdleTestManager(t)
+	const workers = 32
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sh := &shellSession{}
+			ns := &namedSession{name: "race", connectionKey: "dev", shell: sh}
+			existing, installed := m.installSessionIfAbsent(ns)
+			if installed {
+				wins.Add(1)
+				return
+			}
+			sh.close()
+			if existing == nil {
+				t.Error("losing opener must receive the winning session")
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := wins.Load(); got != 1 {
+		t.Fatalf("exactly one opener must install the session, got %d", got)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.sessions) != 1 || m.sessions["race"] == nil {
+		t.Fatalf("session map must contain exactly the winning session, got %d entries", len(m.sessions))
+	}
 }
 
 func TestExpireSessionIfIdleStaleGenerationKeepsSession(t *testing.T) {

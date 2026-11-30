@@ -24,6 +24,37 @@ func bgTestSpec(body string, pty bool, logMaxBytes int) bgJobSpec {
 	}
 }
 
+func TestStartBackgroundCommandReusesRunningSession(t *testing.T) {
+	m := newIdleTestManager(t)
+	ns := &namedSession{
+		name: "bg", connectionKey: "dev", background: true, bgRunning: true,
+		bgCommand: "sleep 60", bgLogPath: "/tmp/x.log",
+	}
+	addSession(m, ns)
+
+	info, err := m.startBackgroundCommand(context.Background(), "bg", SessionOpenOptions{CmdString: "echo ignored"})
+	if err != nil {
+		t.Fatalf("running background session must be reused: %v", err)
+	}
+	if info.Name != "bg" || !info.Running || info.BGCommand != "sleep 60" {
+		t.Fatalf("unexpected reused session info: %+v", info)
+	}
+}
+
+func TestStartBackgroundCommandRefusesFinishedSession(t *testing.T) {
+	m := newIdleTestManager(t)
+	ns := &namedSession{
+		name: "bg", connectionKey: "dev", background: true, bgRunning: false,
+		bgLogPath: "/tmp/x.log",
+	}
+	addSession(m, ns)
+
+	_, err := m.startBackgroundCommand(context.Background(), "bg", SessionOpenOptions{CmdString: "echo ignored"})
+	if err == nil || !strings.Contains(err.Error(), "already exists (finished)") {
+		t.Fatalf("finished background session must be refused, got %v", err)
+	}
+}
+
 func TestParseBGReadOutput(t *testing.T) {
 	read := parseBGReadOutput("__MCP_BG_HDR__running=1 size=42 exit= dropped=0 headlen=0\nhello")
 	if !read.running || read.size != 42 || read.chunk != "hello" {
