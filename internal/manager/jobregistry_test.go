@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,7 +94,7 @@ func TestJobRegistryPersistsAndRecoversAfterRestart(t *testing.T) {
 	if ns == nil || !ns.background || ns.connectionKey != "a" || ns.bgLogPath != "/tmp/x.log" {
 		t.Fatalf("recovered session missing or wrong: %+v", ns)
 	}
-	info, handled, err := m2.idempotentReuse(nil, "job-1", rec.CommandHash)
+	info, handled, err := m2.idempotentReuse(context.Background(), "job-1", rec.CommandHash)
 	if err != nil || !handled || info == nil {
 		t.Fatalf("reuse: handled=%v info=%v err=%v", handled, info, err)
 	}
@@ -110,7 +111,7 @@ func TestJobRegistryConflictAndPurge(t *testing.T) {
 		LogPath: "/tmp/y.log", State: bgStateFinished, CreatedAt: time.Now(),
 	}
 	m := newRecoveredJobManager(t, stateDir, cfg, rec)
-	_, handled, err := m.idempotentReuse(nil, "job-2", "different-hash")
+	_, handled, err := m.idempotentReuse(context.Background(), "job-2", "different-hash")
 	if !handled || AsToolError(err).Code != CodeIdempotencyConflict {
 		t.Fatalf("want IDEMPOTENCY_CONFLICT, handled=%v err=%v", handled, err)
 	}
@@ -118,7 +119,7 @@ func TestJobRegistryConflictAndPurge(t *testing.T) {
 		r.State = bgStatePurged
 		return true
 	})
-	_, handled, err = m.idempotentReuse(nil, "job-2", "hash-a")
+	_, handled, err = m.idempotentReuse(context.Background(), "job-2", "hash-a")
 	if !handled || AsToolError(err).Code != CodeJobPurged {
 		t.Fatalf("want JOB_PURGED, handled=%v err=%v", handled, err)
 	}

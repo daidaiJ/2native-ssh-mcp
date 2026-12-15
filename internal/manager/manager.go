@@ -333,12 +333,6 @@ func (m *Manager) getConfigLocked(name string) (*config.SSHConfig, error) {
 	return cfg, nil
 }
 
-func (m *Manager) sortedConfigNames() []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.sortedConfigNamesLocked()
-}
-
 func (m *Manager) sortedConfigNamesLocked() []string {
 	names := make([]string, 0, len(m.configs))
 	for name := range m.configs {

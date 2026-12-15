@@ -103,43 +103,47 @@ func errorResultFor(err error, res manager.CommandResult) *mcp.CallToolResult {
 		payload["replaySafe"] = res.ReplaySafe
 		// What the remote side can be assumed to have done, and what to do
 		// about it: an interrupted call is not a command that did not run.
-		if res.ExecutionState != "" {
-			payload["executionState"] = res.ExecutionState
-		}
-		if res.Guidance != "" {
-			payload["guidance"] = res.Guidance
-		}
-		if res.NonUTF8 {
-			payload["nonUtf8"] = true
-		}
-		if res.HistorySupplemented > 0 {
-			payload["historySupplemented"] = res.HistorySupplemented
-		}
-		if res.CWD != "" {
-			payload["cwd"] = res.CWD
-		}
-		if res.OutputFile != "" {
-			payload["outputFile"] = res.OutputFile
-			payload["outputFileBytes"] = res.OutputFileBytes
-			payload["outputFileLines"] = res.OutputFileLines
-		}
-		if res.Truncated {
-			payload["truncated"] = true
-			if res.ClippedBytes > 0 {
-				payload["clippedBytes"] = res.ClippedBytes
-			}
-		}
-		if len(res.Lint) > 0 {
-			payload["lint"] = res.Lint
-		}
-		if res.ScriptFile != nil {
-			payload["scriptFile"] = res.ScriptFile
-		}
+		applyPartialFields(payload, res)
 	}
 	text, _ := marshalResultJSON(payload)
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{mcp.NewTextContent(text)},
 		IsError: true,
+	}
+}
+
+func applyPartialFields(payload map[string]any, res manager.CommandResult) {
+	if res.ExecutionState != "" {
+		payload["executionState"] = res.ExecutionState
+	}
+	if res.Guidance != "" {
+		payload["guidance"] = res.Guidance
+	}
+	if res.NonUTF8 {
+		payload["nonUtf8"] = true
+	}
+	if res.HistorySupplemented > 0 {
+		payload["historySupplemented"] = res.HistorySupplemented
+	}
+	if res.CWD != "" {
+		payload["cwd"] = res.CWD
+	}
+	if res.OutputFile != "" {
+		payload["outputFile"] = res.OutputFile
+		payload["outputFileBytes"] = res.OutputFileBytes
+		payload["outputFileLines"] = res.OutputFileLines
+	}
+	if res.Truncated {
+		payload["truncated"] = true
+		if res.ClippedBytes > 0 {
+			payload["clippedBytes"] = res.ClippedBytes
+		}
+	}
+	if len(res.Lint) > 0 {
+		payload["lint"] = res.Lint
+	}
+	if res.ScriptFile != nil {
+		payload["scriptFile"] = res.ScriptFile
 	}
 }
 

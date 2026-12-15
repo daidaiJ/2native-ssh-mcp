@@ -237,11 +237,3 @@ func redactKV(s string) string {
 func redactCommandOutput(stdout, stderr string) (string, string) {
 	return RedactSensitiveOutput(stdout), RedactSensitiveOutput(stderr)
 }
-
-func redactCombinedOutput(output string) string {
-	if !strings.Contains(output, "[stderr]\n") {
-		return RedactSensitiveOutput(output)
-	}
-	parts := strings.SplitN(output, "[stderr]\n", 2)
-	return RedactSensitiveOutput(parts[0]) + "[stderr]\n" + RedactSensitiveOutput(parts[1])
-}
