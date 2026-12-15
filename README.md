@@ -23,7 +23,7 @@
   <img src="docs/images/architecture.png" alt="架构：AI Agent 经 MCP 调用本机 2native-ssh-mcp，再经 SSH 到达远端主机" />
 </p>
 
-AI 助手只看到四个 MCP 工具；本机进程负责 SSH，凭据不会进入模型上下文。
+AI 助手只看到五个 MCP 工具；本机进程负责 SSH，凭据不会进入模型上下文。
 
 ## 📖 文档
 

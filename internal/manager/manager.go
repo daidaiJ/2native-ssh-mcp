@@ -808,9 +808,9 @@ func (m *Manager) RecordFileTransfer(connectionName, action, remotePath string, 
 	}, false)
 }
 
-// RecordFileEdit records one file-edit read/patch/rollback call. Content is
-// never included; hashes, mode, path and changeId let a reviewer correlate
-// the audit record with the local backup.
+// RecordFileEdit records one file-edit read/write/replace/rollback call.
+// Content is never included; hashes, mode, path and changeId let a reviewer
+// correlate the audit record with the local backup.
 func (m *Manager) RecordFileEdit(connectionName, action, remotePath, changeID, beforeHash, afterHash, mode, approval string, exitCode int, success bool, errorCode string) {
 	key := m.resolveName(connectionName)
 	if key == "" {

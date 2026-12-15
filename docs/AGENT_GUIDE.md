@@ -73,22 +73,26 @@ One tool, `action` param. Progress via `notifications/progress` when client send
 - Local path outside the `localPathMode` scope → `LOCAL_PATH_NOT_ALLOWED` with a scope message ("not within the allowed local paths for this connection"); a `..` escape is reported separately as "Path traversal rejected".
 
 ### file-edit
-Small UTF-8 text files (≤ 256 KiB) over SFTP (exec mode only). One tool, `action` param: `read` | `patch` | `rollback`.
+Small UTF-8 text files (≤ 256 KiB) over SFTP (exec mode only). One tool, `action` param: `read` | `write` | `replace` | `rollback`.
 
 | Param | Type | Req | Notes |
 |---|---|---|---|
-| `action` | string | ✅ | `read` / `patch` / `rollback` |
+| `action` | string | ✅ | `read` / `write` / `replace` / `rollback` |
 | `remotePath` | string | ✅ | Absolute POSIX path under `allowedRemotePaths` if configured; symlinks/directories are rejected |
 | `connectionName` | string | | Name or alias; same default rule as execute-command |
-| `ifSha256` | string | patch ✅ | 64-hex sha256 from `read`; mismatch → `FILE_CONFLICT` before any write |
-| `patch` | string | patch ✅ | Single-file unified diff; exact context match, no fuzzy apply; multi-file diffs rejected |
-| `changeId` | string | rollback ✅ | `changeId` returned by `patch` |
-| `idempotencyKey` | string | | Optional for patch; same key + same path/ifSha256/patch returns the recorded result (`reused=true`), different params → `IDEMPOTENCY_CONFLICT` |
+| `ifSha256` | string | replace ✅; write for overwrite | 64-hex sha256 from `read`. `write` creates a new file when omitted and requires a matching hash to overwrite; `replace` always requires it. Mismatch → `FILE_CONFLICT` before any write |
+| `content` | string | write ✅ | Full UTF-8 file content; empty string allowed |
+| `oldText` | string | replace ✅ | Exact text to replace; must occur exactly once (0 or >1 → `FILE_CONFLICT` with `occurrences`) |
+| `newText` | string | | Replacement text for `replace`; may be empty to delete `oldText` |
+| `changeId` | string | rollback ✅ | `changeId` returned by write/replace |
+| `idempotencyKey` | string | | Optional for write/replace; same key + same path/ifSha256/request returns the recorded result (`reused=true`), different params → `IDEMPOTENCY_CONFLICT` |
 
-- `read` returns raw `sha256`, `mode` (e.g. `"0644"`), `size`, `text`; non-UTF-8 or >256 KiB fails (`FILE_NOT_UTF8` / `FILE_TOO_LARGE`). With `redactSecrets: true`, `text` is redacted (`redacted: true`) while `sha256` stays the raw hash; **`patch` is rejected on such connections** until redaction is reversible.
-- `patch` flow: read target + hash check → apply diff → write same-directory hidden temp (chmod 0600 then write) → verify temp sha256 → re-read target hash+mode → `posix-rename` (preserving original mode) → verify final hash+mode. Target changes → `FILE_CONFLICT`; rename outcome unconfirmed → `REMOTE_STATE_UNKNOWN` with `changeId`/hashes, do not blindly retry.
-- Backup: local state dir (default `.ssh-mcp-state`, `--state-dir` or `$global.stateDir`; directory 0700, files 0600, 7-day TTL, bounded count/bytes), stored **before** commit. **Backups may contain plaintext secrets** — protect the state dir like credentials.
-- `rollback` restores the backup only if the remote file still matches `afterSha256`+mode (else `FILE_CONFLICT`); repeating rollback after success is idempotent. `approvalMode: "ask-destructive"` gates `patch`/`rollback` with an elicitation showing path + diff preview (or changeId for rollback); decline/timeout → no modification.
+- `read` returns raw `sha256`, `mode` (e.g. `"0644"`), `size`, `text`; non-UTF-8 or >256 KiB fails (`FILE_NOT_UTF8` / `FILE_TOO_LARGE`). With `redactSecrets: true`, `text` is redacted (`redacted: true`) while `sha256` stays the raw hash; `write` and `replace` still work from caller-supplied `content`/`oldText` (do not derive them from redacted text unless that is what you intend to write).
+- `write` creates a new file when `ifSha256` is omitted (mode 0600) and atomically overwrites an existing one when `ifSha256` matches (mode preserved). Providing `ifSha256` for a missing target or omitting it for an existing target → `FILE_CONFLICT`.
+- `replace` replaces one unique `oldText` occurrence in an existing file; requires `ifSha256`, rejects non-UTF-8 or >256 KiB results. `write`/`replace` both write a same-directory hidden temp (chmod 0600 first), verify its sha256, re-check the target state (hash+mode, or absence for create), `posix-rename`, then verify the final hash+mode. `FILE_CONFLICT` → re-read and retry; `REMOTE_STATE_UNKNOWN` → inspect before retrying.
+- Backup: existing-file writes/replaces store a local backup in the state dir (default `.ssh-mcp-state`, `--state-dir` or `$global.stateDir`; directory 0700, files 0600, 7-day TTL, bounded count/bytes), **before** commit. **Backups may contain plaintext secrets** — protect the state dir like credentials. Newly created files have no backup record file.
+- `rollback` restores the backup only if the remote file still matches `afterSha256`+mode; for a file created by `write` it removes the file only when it still matches `afterSha256`+mode (result has `deleted: true`). Repeated rollback after success is idempotent; mismatch → `FILE_CONFLICT`.
+- `approvalMode: "ask-destructive"` gates `write`/`replace`/`rollback` with an elicitation showing path + content preview (or changeId for rollback); decline/timeout → no modification.
 - Audit records carry `remotePath`, `changeId`, `beforeSha256`, `afterSha256`, `mode` (never file content).
 
 ### list-servers

@@ -196,10 +196,11 @@ func wrapWithGate(ctx context.Context, srv *server.MCPServer, m *manager.Manager
 	return approvalGate(ctx, srv, cfg, cmdString)
 }
 
-// fileEditApprovalGate gates file-edit patch/rollback when the connection is
-// in ask-destructive mode. The prompt shows the remote path and a bounded
-// preview (the diff for patch; changeId/restore note for rollback).
-func fileEditApprovalGate(ctx context.Context, srv *server.MCPServer, m *manager.Manager, connectionName, action, remotePath, changeID, diffPreview string) (bool, string, string, *mcp.CallToolResult) {
+// fileEditApprovalGate gates file-edit write/replace/rollback when the
+// connection is in ask-destructive mode. The prompt shows the remote path and
+// a bounded preview (new content or old/new text for write/replace;
+// changeId/restore note for rollback).
+func fileEditApprovalGate(ctx context.Context, srv *server.MCPServer, m *manager.Manager, connectionName, action, remotePath, changeID, preview string) (bool, string, string, *mcp.CallToolResult) {
 	cfg := m.ConfigFor("", connectionName)
 	if cfg == nil || cfg.ApprovalMode != config.ApprovalModeAskDestructive {
 		return true, "", manager.ApprovalAuto, nil
@@ -210,10 +211,10 @@ func fileEditApprovalGate(ctx context.Context, srv *server.MCPServer, m *manager
 	}
 	body := fmt.Sprintf("File edit on SSH connection %s\nAction: %s\nRemote path: %s\n",
 		target, action, remotePath)
-	if action == "patch" {
-		body += "Diff preview:\n" + truncateRunes(diffPreview, 1500) + "\n"
-	} else {
-		body += fmt.Sprintf("Restore local backup for changeId: %s\n", changeID)
+	if action == "rollback" {
+		body += fmt.Sprintf("Restore local backup (or remove a created file) for changeId: %s\n", changeID)
+	} else if preview != "" {
+		body += "Change preview:\n" + truncateRunes(preview, 1500) + "\n"
 	}
 	body += "Allow this file modification?"
 	return requestConfirmation(ctx, srv, cfg, confirmationRequestWithMessage(body))

@@ -23,7 +23,7 @@ An SSH-based MCP (Model Context Protocol) server in Go. Lets AI assistants run r
   <img src="docs/images/architecture.png" alt="Architecture: AI agents talk MCP to a local 2native-ssh-mcp process, which SSHs to remote hosts" />
 </p>
 
-The agent only sees four MCP tools. SSH credentials stay in the local process and never enter the model context.
+The agent only sees five MCP tools. SSH credentials stay in the local process and never enter the model context.
 
 ## 📖 Docs
 

@@ -19,17 +19,19 @@ const (
 )
 
 type fileEditRecord struct {
+	Action         string     `json:"action,omitempty"`
 	ChangeID       string     `json:"changeId"`
 	Connection     string     `json:"connection"`
 	RemotePath     string     `json:"remotePath"`
 	Mode           string     `json:"mode"`
+	Created        bool       `json:"created,omitempty"`
 	BeforeSha256   string     `json:"beforeSha256"`
 	AfterSha256    string     `json:"afterSha256"`
 	BeforeSize     int64      `json:"beforeSize"`
 	BackupFile     string     `json:"backupFile,omitempty"`
 	IdempotencyKey string     `json:"idempotencyKey,omitempty"`
 	InputSha256    string     `json:"inputSha256,omitempty"`
-	PatchHash      string     `json:"patchHash,omitempty"`
+	ChangeHash     string     `json:"changeHash,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	RolledBackAt   *time.Time `json:"rolledBackAt,omitempty"`
 }
@@ -88,6 +90,14 @@ func (m *Manager) backupPath(rec *fileEditRecord) string {
 // remote commit, so a rollback record exists even if the commit response is
 // lost. Caller must hold m.fileMu.
 func (m *Manager) saveFileEditLocked(rec *fileEditRecord, before []byte) error {
+	if rec.Created {
+		m.fileEdits[rec.ChangeID] = rec
+		if err := m.persistFileEditsLocked(); err != nil {
+			delete(m.fileEdits, rec.ChangeID)
+			return newToolError(CodeLocalFileWriteFailed, fmt.Sprintf("Cannot persist file-edit registry: %v", err), false)
+		}
+		return nil
+	}
 	if m.stateDir == "" {
 		m.fileEdits[rec.ChangeID] = rec
 		m.fileMemBackups[rec.ChangeID] = append([]byte(nil), before...)

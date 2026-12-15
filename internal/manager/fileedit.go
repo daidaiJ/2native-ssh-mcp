@@ -19,7 +19,7 @@ import (
 	"2native-ssh-mcp/internal/logger"
 )
 
-// maxFileEditTextBytes is the UTF-8 text ceiling for read/patch/rollback.
+// maxFileEditTextBytes is the UTF-8 text ceiling for read/write/replace/rollback.
 const maxFileEditTextBytes = 256 * 1024
 
 // FileReadResult is the structured result of file-edit action=read.
@@ -33,7 +33,7 @@ type FileReadResult struct {
 	Redacted   bool   `json:"redacted,omitempty"`
 }
 
-// FileEditResult is the structured result of patch/rollback.
+// FileEditResult is the structured result of write/replace/rollback.
 type FileEditResult struct {
 	Action       string `json:"action"`
 	ChangeID     string `json:"changeId"`
@@ -42,8 +42,10 @@ type FileEditResult struct {
 	AfterSha256  string `json:"afterSha256"`
 	Mode         string `json:"mode"`
 	BackupPath   string `json:"backupPath,omitempty"`
+	Created      bool   `json:"created,omitempty"`
 	Reused       bool   `json:"reused,omitempty"`
 	RolledBack   bool   `json:"rolledBack,omitempty"`
+	Deleted      bool   `json:"deleted,omitempty"`
 }
 
 func hashHex(data []byte) string {
@@ -55,7 +57,7 @@ func formatFileMode(m os.FileMode) string {
 	return fmt.Sprintf("%04o", m.Perm())
 }
 
-func requireSha256(value, field string) (string, error) {
+func validateSha256(value, field string) (string, error) {
 	v := strings.ToLower(strings.TrimSpace(value))
 	if len(v) != 64 {
 		return "", newToolError(CodeCommandValidationFailed,
@@ -66,6 +68,22 @@ func requireSha256(value, field string) (string, error) {
 			fmt.Sprintf("%s must be a hex sha256 value: %v", field, err), false)
 	}
 	return v, nil
+}
+
+func requireSha256(value, field string) (string, error) {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return "", newToolError(CodeCommandValidationFailed,
+			fmt.Sprintf("%s is required for this action", field), false)
+	}
+	return validateSha256(v, field)
+}
+
+func optionalSha256(value, field string) (string, error) {
+	if strings.TrimSpace(value) == "" {
+		return "", nil
+	}
+	return validateSha256(value, field)
 }
 
 // resolveFileEditTarget applies the same connection/path-scope checks as the
@@ -234,121 +252,24 @@ func fileEditResult(action string, rec *fileEditRecord, backupPath string, reuse
 		AfterSha256:  rec.AfterSha256,
 		Mode:         rec.Mode,
 		BackupPath:   backupPath,
+		Created:      rec.Created,
 		Reused:       reused,
 	}
 }
 
-// findPatchByKeyLocked resolves a previously committed patch for an
+// findEditByKeyLocked resolves a previously committed write/replace for an
 // idempotency key. Caller must hold m.fileMu.
-func (m *Manager) findPatchByKeyLocked(key, connKey, remotePath, ifSha, patchHash string) (*FileEditResult, bool, error) {
+func (m *Manager) findEditByKeyLocked(key, connKey, remotePath, ifSha, changeHash string) (*FileEditResult, bool, error) {
 	for _, rec := range m.fileEdits {
 		if rec.IdempotencyKey != key {
 			continue
 		}
-		if rec.Connection != connKey || rec.RemotePath != remotePath || rec.InputSha256 != ifSha || rec.PatchHash != patchHash {
+		if rec.Connection != connKey || rec.RemotePath != remotePath || rec.InputSha256 != ifSha || rec.ChangeHash != changeHash {
 			return nil, true, idempotencyConflictError(key)
 		}
-		return fileEditResult("patch", rec, m.backupPath(rec), true), true, nil
+		return fileEditResult(rec.Action, rec, m.backupPath(rec), true), true, nil
 	}
 	return nil, false, nil
-}
-
-// FilePatch applies one strict unified diff atomically. ifSha256 must match
-// the current target; the target hash and mode are checked again just before
-// the atomic rename. A backup (local, 0600) is saved before commit so the
-// change can be rolled back with its changeId.
-func (m *Manager) FilePatch(ctx context.Context, remotePath, ifSha, patch, idempotencyKey, name string) (*FileEditResult, error) {
-	if idempotencyKey != "" {
-		if err := validateIdempotencyKey(idempotencyKey); err != nil {
-			return nil, err
-		}
-	}
-	cfg, key, validated, err := m.resolveFileEditTarget(remotePath, name)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.GetRedactSecrets() {
-		return nil, newToolError(CodeCommandValidationFailed,
-			"file-edit patch is disabled on connections with redactSecrets=true (secret redaction is not reversible yet); set redactSecrets=false on this connection or edit another way", false)
-	}
-	ifSha, err = requireSha256(ifSha, "ifSha256")
-	if err != nil {
-		return nil, err
-	}
-	patchHash := hashHex([]byte(patch))
-
-	m.fileMu.Lock()
-	defer m.fileMu.Unlock()
-	if idempotencyKey != "" {
-		result, handled, err := m.findPatchByKeyLocked(idempotencyKey, key, validated, ifSha, patchHash)
-		if handled {
-			return result, err
-		}
-	}
-
-	changeID := randomID("edit")
-	var rec *fileEditRecord
-	err = m.withEditSftp(ctx, cfg, key, name, func(sc *sftp.Client) error {
-		return m.applyPatchOverSftp(sc, key, validated, ifSha, patch, patchHash, idempotencyKey, changeID, &rec)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return fileEditResult("patch", rec, m.backupPath(rec), false), nil
-}
-
-func (m *Manager) applyPatchOverSftp(sc *sftp.Client, connKey, remotePath, ifSha, patch, patchHash, idempotencyKey, changeID string, out **fileEditRecord) error {
-	data, fi, err := readRemoteEditFile(sc, remotePath)
-	if err != nil {
-		return err
-	}
-	beforeHash := hashHex(data)
-	if beforeHash != ifSha {
-		return withDetails(newToolError(CodeFileConflict,
-			fmt.Sprintf("Target changed since it was read: ifSha256=%s but current sha256=%s; re-read the file and regenerate the patch", ifSha, beforeHash), false),
-			map[string]any{"remotePath": remotePath, "expectedSha256": ifSha, "currentSha256": beforeHash})
-	}
-	if !utf8.Valid(data) {
-		return newToolError(CodeFileNotUTF8,
-			fmt.Sprintf("Remote file is not valid UTF-8 text (file-edit only handles UTF-8 text): %s", remotePath), false)
-	}
-	newData, err := applyUnifiedPatch(data, patch)
-	if err != nil {
-		return err
-	}
-	if !utf8.Valid(newData) {
-		return newToolError(CodeFileNotUTF8, "Patch result is not valid UTF-8 text", false)
-	}
-	if len(newData) > maxFileEditTextBytes {
-		return withDetails(newToolError(CodeFileTooLarge,
-			fmt.Sprintf("Patch result is %d bytes, exceeding the %d-byte file-edit text limit", len(newData), maxFileEditTextBytes), false),
-			map[string]any{"size": len(newData), "limit": maxFileEditTextBytes})
-	}
-	mode := fi.Mode().Perm()
-	rec := &fileEditRecord{
-		ChangeID:       changeID,
-		Connection:     connKey,
-		RemotePath:     remotePath,
-		Mode:           formatFileMode(mode),
-		BeforeSha256:   beforeHash,
-		AfterSha256:    hashHex(newData),
-		BeforeSize:     int64(len(data)),
-		IdempotencyKey: idempotencyKey,
-		InputSha256:    ifSha,
-		PatchHash:      patchHash,
-		CreatedAt:      time.Now(),
-	}
-	if err := m.saveFileEditLocked(rec, data); err != nil {
-		return err
-	}
-	if _, err := m.commitRemoteFile(sc, remotePath, beforeHash, mode, newData, changeID); err != nil {
-		if AsToolError(err).Code != CodeRemoteStateUnknown {
-			m.removeFileEditLocked(changeID)
-		}
-		return err
-	}
-	*out = rec
-	return nil
 }
 
 func writeRemoteTemp(sc *sftp.Client, tempPath string, data []byte) error {
@@ -395,15 +316,29 @@ func verifyTargetState(sc *sftp.Client, remotePath, wantHash string, wantMode os
 	return nil
 }
 
+func ensureTargetMissing(sc *sftp.Client, remotePath, stage string) error {
+	_, err := sc.Lstat(remotePath)
+	if err == nil {
+		return withDetails(newToolError(CodeFileConflict,
+			fmt.Sprintf("Target appeared %s: %s already exists", stage, remotePath), false),
+			map[string]any{"remotePath": remotePath, "nextAction": "read the file and retry write with its ifSha256"})
+	}
+	if !isSFTPNotExist(err) {
+		return classifyFileReadError(remotePath, err)
+	}
+	return nil
+}
+
 func isRenameUnsupported(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "not supported") || strings.Contains(msg, "unsupported") || strings.Contains(msg, "posix-rename")
 }
 
 // commitRemoteFile writes newData to a same-directory temp file, verifies its
-// hash, re-checks the target hash+mode, then atomically renames. Any error
-// after the rename request is sent reports REMOTE_STATE_UNKNOWN with details.
-func (m *Manager) commitRemoteFile(sc *sftp.Client, remotePath, expectedBeforeHash string, expectedMode os.FileMode, newData []byte, changeID string) (string, error) {
+// hash, re-checks the target state (hash+mode, or absence when creating), then
+// atomically renames. Any error after the rename request is sent reports
+// REMOTE_STATE_UNKNOWN with details.
+func (m *Manager) commitRemoteFile(sc *sftp.Client, remotePath, expectedBeforeHash string, expectedMode os.FileMode, newData []byte, changeID string, create bool) (string, error) {
 	afterHash := hashHex(newData)
 	tempPath := path.Join(path.Dir(remotePath), "."+path.Base(remotePath)+".2native-edit-"+changeID)
 	if err := writeRemoteTemp(sc, tempPath, newData); err != nil {
@@ -423,7 +358,11 @@ func (m *Manager) commitRemoteFile(sc *sftp.Client, remotePath, expectedBeforeHa
 		return "", newToolError(CodeSFTPError,
 			fmt.Sprintf("Temp file verification failed for %s; target was not modified", remotePath), false)
 	}
-	if err := verifyTargetState(sc, remotePath, expectedBeforeHash, expectedMode, "before commit"); err != nil {
+	if create {
+		if err := ensureTargetMissing(sc, remotePath, "before create"); err != nil {
+			return "", err
+		}
+	} else if err := verifyTargetState(sc, remotePath, expectedBeforeHash, expectedMode, "before commit"); err != nil {
 		return "", err
 	}
 	if err := sc.Chmod(tempPath, expectedMode); err != nil {
@@ -443,7 +382,7 @@ func (m *Manager) commitRemoteFile(sc *sftp.Client, remotePath, expectedBeforeHa
 				"changeId":       changeID,
 				"tempPath":       tempPath,
 				"expectedSha256": afterHash,
-				"nextAction":     "read the file or use rollback with changeId; do not blindly re-apply the patch",
+				"nextAction":     "read the file or use rollback with changeId; do not blindly re-apply the edit",
 			})
 	}
 	ok = true
@@ -460,10 +399,67 @@ func (m *Manager) commitRemoteFile(sc *sftp.Client, remotePath, expectedBeforeHa
 	return afterHash, nil
 }
 
-// FileRollback restores the backup recorded for changeID, checking that the
-// remote file still has the patch's after-hash and mode. Repeating rollback
-// after it already succeeded is idempotent when the file is still at the
-// restored hash.
+func rollbackCreatedOverSftp(sc *sftp.Client, remotePath string, rec *fileEditRecord, mode os.FileMode) (bool, error) {
+	_, err := sc.Lstat(remotePath)
+	if err != nil {
+		if isSFTPNotExist(err) {
+			// Missing is the desired restored state: either a previous rollback
+			// won, or an uncertain create never landed.
+			return rec.RolledBackAt != nil, nil
+		}
+		return false, classifyFileReadError(remotePath, err)
+	}
+	data, fi, err := readRemoteEditFile(sc, remotePath)
+	if err != nil {
+		return false, err
+	}
+	if hashHex(data) != rec.AfterSha256 || fi.Mode().Perm() != mode {
+		return false, withDetails(newToolError(CodeFileConflict,
+			fmt.Sprintf("Remote file changed after edit %q: expected sha256=%s mode=%s, found sha256=%s mode=%s; rollback refused",
+				rec.ChangeID, rec.AfterSha256, rec.Mode, hashHex(data), formatFileMode(fi.Mode())), false),
+			map[string]any{
+				"remotePath":     remotePath,
+				"changeId":       rec.ChangeID,
+				"expectedSha256": rec.AfterSha256,
+				"currentSha256":  hashHex(data),
+			})
+	}
+	if err := sc.Remove(remotePath); err != nil {
+		return false, newToolError(CodeSFTPError,
+			fmt.Sprintf("Cannot remove created file %s during rollback: %v", remotePath, err), false)
+	}
+	return false, nil
+}
+
+func (m *Manager) rollbackExistingOverSftp(sc *sftp.Client, remotePath string, rec *fileEditRecord, mode os.FileMode, backup []byte, already *bool) error {
+	data, fi, err := readRemoteEditFile(sc, remotePath)
+	if err != nil {
+		return err
+	}
+	currentHash := hashHex(data)
+	if rec.RolledBackAt != nil && currentHash == rec.BeforeSha256 && fi.Mode().Perm() == mode {
+		*already = true
+		return nil
+	}
+	if currentHash != rec.AfterSha256 || fi.Mode().Perm() != mode {
+		return withDetails(newToolError(CodeFileConflict,
+			fmt.Sprintf("Remote file changed after edit %q: expected sha256=%s mode=%s, found sha256=%s mode=%s; rollback refused",
+				rec.ChangeID, rec.AfterSha256, rec.Mode, currentHash, formatFileMode(fi.Mode())), false),
+			map[string]any{
+				"remotePath":     remotePath,
+				"changeId":       rec.ChangeID,
+				"expectedSha256": rec.AfterSha256,
+				"currentSha256":  currentHash,
+			})
+	}
+	_, err = m.commitRemoteFile(sc, remotePath, rec.AfterSha256, mode, backup, randomID("rb"), false)
+	return err
+}
+
+// FileRollback restores the backup recorded for changeID (or removes a file
+// created by write), checking that the remote file still has the edit's
+// after-hash and mode. Repeating rollback after it already succeeded is
+// idempotent when the remote still matches the restored state.
 func (m *Manager) FileRollback(ctx context.Context, remotePath, changeID, name string) (*FileEditResult, error) {
 	if strings.TrimSpace(changeID) == "" {
 		return nil, newToolError(CodeCommandValidationFailed, "changeId is required for rollback", false)
@@ -483,42 +479,34 @@ func (m *Manager) FileRollback(ctx context.Context, remotePath, changeID, name s
 		return nil, newToolError(CodeCommandValidationFailed,
 			fmt.Sprintf("changeId %q belongs to a different connection or remote path", changeID), false)
 	}
-	backup, err := m.readFileBackupLocked(rec)
-	if err != nil {
-		return nil, err
-	}
-	if hashHex(backup) != rec.BeforeSha256 {
-		return nil, newToolError(CodeFileConflict,
-			fmt.Sprintf("Local backup for change %q failed its sha256 check; refusing to restore it", changeID), false)
-	}
 	mode := os.FileMode(0)
 	if _, err := fmt.Sscanf(rec.Mode, "%o", &mode); err != nil {
 		mode = 0o600
 	}
+	var backup []byte
+	if !rec.Created {
+		backup, err = m.readFileBackupLocked(rec)
+		if err != nil {
+			return nil, err
+		}
+		if hashHex(backup) != rec.BeforeSha256 {
+			return nil, newToolError(CodeFileConflict,
+				fmt.Sprintf("Local backup for change %q failed its sha256 check; refusing to restore it", changeID), false)
+		}
+	}
 	already := false
 	err = m.withEditSftp(ctx, cfg, key, name, func(sc *sftp.Client) error {
-		data, fi, rerr := readRemoteEditFile(sc, validated)
-		if rerr != nil {
+		if rec.Created {
+			var a bool
+			var rerr error
+			a, rerr = rollbackCreatedOverSftp(sc, validated, rec, mode)
+			already = a
 			return rerr
 		}
-		currentHash := hashHex(data)
-		if rec.RolledBackAt != nil && currentHash == rec.BeforeSha256 && fi.Mode().Perm() == mode {
-			already = true
-			return nil
-		}
-		if currentHash != rec.AfterSha256 || fi.Mode().Perm() != mode {
-			return withDetails(newToolError(CodeFileConflict,
-				fmt.Sprintf("Remote file changed after patch %q: expected sha256=%s mode=%s, found sha256=%s mode=%s; rollback refused",
-					changeID, rec.AfterSha256, rec.Mode, currentHash, formatFileMode(fi.Mode())), false),
-				map[string]any{
-					"remotePath":     validated,
-					"changeId":       changeID,
-					"expectedSha256": rec.AfterSha256,
-					"currentSha256":  currentHash,
-				})
-		}
-		_, cerr := m.commitRemoteFile(sc, validated, rec.AfterSha256, mode, backup, randomID("rb"))
-		return cerr
+		var a bool
+		rerr := m.rollbackExistingOverSftp(sc, validated, rec, mode, backup, &a)
+		already = a
+		return rerr
 	})
 	if err != nil {
 		return nil, err
@@ -531,10 +519,13 @@ func (m *Manager) FileRollback(ctx context.Context, remotePath, changeID, name s
 		}
 	}
 	result := fileEditResult("rollback", rec, m.backupPath(rec), already)
-	// For rollback the "before" is the patched hash and "after" is the
-	// restored original hash; rename the fields so the result describes
-	// the rollback operation itself.
+	// For rollback the "before" is the edited hash and "after" is the
+	// restored state; rename the fields so the result describes the rollback.
 	result.BeforeSha256, result.AfterSha256 = rec.AfterSha256, rec.BeforeSha256
 	result.RolledBack = true
+	if rec.Created {
+		result.AfterSha256 = ""
+		result.Deleted = true
+	}
 	return result, nil
 }

@@ -241,22 +241,26 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 
 ### file-edit
 
-小体积 UTF-8 文本文件（≤ 256 KiB）的读/改/回滚（仅 exec 模式，走 SFTP）。`action` 参数：`read` | `patch` | `rollback`。
+小体积 UTF-8 文本文件（≤ 256 KiB）的读/写/替换/回滚（仅 exec 模式，走 SFTP）。`action` 参数：`read` | `write` | `replace` | `rollback`。
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
-| `action` | ✅ | `read` / `patch` / `rollback` |
+| `action` | ✅ | `read` / `write` / `replace` / `rollback` |
 | `remotePath` | ✅ | 远端绝对路径（受 `allowedRemotePaths` 限制）；符号链接/目录直接拒绝 |
 | `connectionName` | | 连接名或别名；默认连接规则同 execute-command |
-| `ifSha256` | patch ✅ | 读取时拿到的 64 位十六进制 sha256；不匹配返回 `FILE_CONFLICT`，不写任何内容 |
-| `patch` | patch ✅ | 单文件 unified diff，上下文逐行精确匹配，不支持模糊应用/多文件 |
-| `changeId` | rollback ✅ | `patch` 返回的变更 ID |
-| `idempotencyKey` | | patch 可选幂等键；同键同参数返回已记录结果（`reused=true`），参数不同报 `IDEMPOTENCY_CONFLICT` |
+| `ifSha256` | replace ✅；write 覆盖时 ✅ | 读取时拿到的 64 位十六进制 sha256。`write` 省略表示新建，覆盖已有文件必须匹配；`replace` 必须提供；不匹配返回 `FILE_CONFLICT`，不写任何内容 |
+| `content` | write ✅ | 完整 UTF-8 文件内容；可为空字符串（新建/清空） |
+| `oldText` | replace ✅ | 被替换的精确文本，必须在文件中恰好出现一次（0 次或多次返回 `FILE_CONFLICT` 并带 `occurrences`） |
+| `newText` | | 替换后的文本；可为空，表示删除 `oldText` |
+| `changeId` | rollback ✅ | write/replace 返回的变更 ID |
+| `idempotencyKey` | | write/replace 可选幂等键；同键同路径/同 ifSha256/同请求返回已记录结果（`reused=true`），参数不同报 `IDEMPOTENCY_CONFLICT` |
 
-- `read` 返回原始 `sha256`、`mode`（如 `"0644"`）、`size`、`text`；非 UTF-8 或超过 256 KiB 直接失败（`FILE_NOT_UTF8` / `FILE_TOO_LARGE`）。连接开了 `redactSecrets` 时 `text` 被脱敏（`redacted: true`），`sha256` 仍是原文哈希，且 **patch 会被明确拒绝**（脱敏不可逆前不允许基于脱敏文本改文件）。
-- `patch` 流程：校验目标哈希 → 应用 diff → 同目录隐藏临时文件先 chmod 0600 再写入 → 校验临时文件 sha256 → 提交前重读目标哈希与 mode → `posix-rename` 原子替换（保留原 mode）→ 校验最终哈希与 mode。目标变了返回 `FILE_CONFLICT`；rename 结果不确定返回 `REMOTE_STATE_UNKNOWN`（带 `changeId`/哈希，别盲目重试）。
-- 备份：本地状态目录（默认 `.ssh-mcp-state`，可用 `--state-dir` 或 `$global.stateDir` 改；目录 0700、文件 0600、7 天过期、数量/容量上限），在提交前写入。**备份可能包含明文密钥**，请按凭据同等保护状态目录。
-- `rollback` 只在远端文件仍匹配 patch 后的 `afterSha256`+mode 时恢复备份，否则 `FILE_CONFLICT`；成功后重复 rollback 幂等。`approvalMode: "ask-destructive"` 下 `patch`/`rollback` 会弹窗确认（展示路径 + diff 预览 / changeId），拒绝或超时不修改文件。
+- `read` 返回原始 `sha256`、`mode`（如 `"0644"`）、`size`、`text`；非 UTF-8 或超过 256 KiB 直接失败（`FILE_NOT_UTF8` / `FILE_TOO_LARGE`）。连接开了 `redactSecrets` 时 `text` 被脱敏（`redacted: true`），`sha256` 仍是原文哈希；`write`/`replace` 仍可基于调用方提供的 `content`/`oldText` 执行（不要把脱敏文本当作原文回写，除非这就是目的）。
+- `write`：省略 `ifSha256` 新建文件（mode `0600`）；提供匹配的 `ifSha256` 原子覆盖已有文件（保留原 mode）。目标已存在但省略 hash、目标不存在却提供 hash，均返回 `FILE_CONFLICT`。
+- `replace`：在已有文件中替换唯一一处 `oldText`，必须提供 `ifSha256`，结果非 UTF-8 或超过 256 KiB 直接拒绝。`write`/`replace` 都走同目录隐藏临时文件（先 chmod 0600 再写入）→ 校验临时文件 sha256 → 提交前重读目标状态（已有文件的哈希+mode，或新建时目标仍不存在）→ `posix-rename` 原子替换 → 校验最终哈希与 mode。目标变了返回 `FILE_CONFLICT`；rename 结果不确定返回 `REMOTE_STATE_UNKNOWN`（带 `changeId`/哈希，别盲目重试）。
+- 备份：已有文件的写入/替换会在本地状态目录（默认 `.ssh-mcp-state`，可用 `--state-dir` 或 `$global.stateDir` 改；目录 0700、文件 0600、7 天过期、数量/容量上限）提交前保存备份；新建文件没有备份文件。**备份可能包含明文密钥**，请按凭据同等保护状态目录。
+- `rollback`：已有文件只在远端仍匹配 `afterSha256`+mode 时恢复备份；`write` 新建的文件只在远端仍匹配 `afterSha256`+mode 时删除（结果带 `deleted: true`）。成功后重复 rollback 幂等，不匹配返回 `FILE_CONFLICT`。
+- `approvalMode: "ask-destructive"` 下 `write`/`replace`/`rollback` 会弹窗确认（展示路径 + 内容预览 / changeId），拒绝或超时不修改文件。
 - 审计记录包含 `remotePath`、`changeId`、`beforeSha256`、`afterSha256`、`mode`（不记录文件内容）。
 
 ### list-servers
