@@ -20,6 +20,7 @@ import (
 func RegisterAll(s *server.MCPServer, m *manager.Manager) {
 	registerExecuteCommand(s, m)
 	registerFileTransfer(s, m)
+	registerFileEdit(s, m)
 	registerListServers(s, m)
 	registerSession(s, m)
 }
@@ -55,11 +56,15 @@ func marshalCompactJSON(v any) (string, error) {
 // does: a JSON object with code, message and retriable.
 func errorResult(err error) *mcp.CallToolResult {
 	te := manager.AsToolError(err)
-	text, _ := marshalResultJSON(map[string]any{
+	payload := map[string]any{
 		"code":      te.Code,
 		"message":   te.Message,
 		"retriable": te.Retriable,
-	})
+	}
+	for k, v := range te.Details {
+		payload[k] = v
+	}
+	text, _ := marshalResultJSON(payload)
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{mcp.NewTextContent(text)},
 		IsError: true,
@@ -77,6 +82,9 @@ func errorResultFor(err error, res manager.CommandResult) *mcp.CallToolResult {
 		"code":      te.Code,
 		"message":   te.Message,
 		"retriable": te.Retriable,
+	}
+	for k, v := range te.Details {
+		payload[k] = v
 	}
 	if res.Connection != "" {
 		payload["connection"] = res.Connection

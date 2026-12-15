@@ -63,6 +63,11 @@ type SessionOpenOptions struct {
 	// Script is uploaded after whitelist/blacklist and lint pass, and
 	// before the detached job starts.
 	Script *ScriptUpload
+	// IdempotencyKey optionally makes a background start idempotent: a
+	// retry with the same key and command/directory returns the existing
+	// session (reused=true) or conflicts; after a restart the persistent
+	// registry rebuilds the session so its state can be checked.
+	IdempotencyKey string
 }
 
 // SessionOutput holds polled background session output.
@@ -97,16 +102,29 @@ type SessionOutput struct {
 // is true, cmdString must be set and the command runs detached to a remote log.
 // The context carries the Elicitor for any dial this open triggers.
 func (m *Manager) OpenSessionWithOptions(ctx context.Context, sessionName, connectionName string, opts SessionOpenOptions) (*SessionInfo, error) {
+	if opts.Background && strings.TrimSpace(opts.CmdString) == "" {
+		return nil, newToolError(CodeCommandValidationFailed,
+			"cmdString is required when background is true", false)
+	}
+	if opts.Background && opts.IdempotencyKey != "" {
+		if err := validateIdempotencyKey(opts.IdempotencyKey); err != nil {
+			return nil, err
+		}
+		// Serialize from the key lookup through the remote launch so
+		// two concurrent calls with the same key launch at most one job.
+		m.bgStartMu.Lock()
+		defer m.bgStartMu.Unlock()
+		info, handled, err := m.idempotentReuse(ctx, opts.IdempotencyKey, bgCommandHash(opts))
+		if handled {
+			return info, err
+		}
+	}
 	info, err := m.openOrReuseSession(ctx, sessionName, connectionName)
 	if err != nil {
 		return nil, err
 	}
 	if !opts.Background {
 		return info, nil
-	}
-	if strings.TrimSpace(opts.CmdString) == "" {
-		return nil, newToolError(CodeCommandValidationFailed,
-			"cmdString is required when background is true", false)
 	}
 	return m.startBackgroundCommand(ctx, sessionName, opts)
 }
@@ -264,6 +282,11 @@ func (m *Manager) startBackgroundCommand(ctx context.Context, sessionName string
 		return nil, err
 	}
 	if existing != nil {
+		if opts.IdempotencyKey != "" {
+			m.registerKeyForExistingBG(ns, opts)
+			existing.IdempotencyKey = opts.IdempotencyKey
+			existing.Reused = true
+		}
 		return existing, nil
 	}
 	defer ns.bgOpMu.Unlock()
@@ -271,80 +294,17 @@ func (m *Manager) startBackgroundCommand(ctx context.Context, sessionName string
 	m.beginOp(ns.connectionKey)
 	defer m.endOp(ns.connectionKey)
 
-	auditText := auditTextFor(opts.CmdString, opts.AuditCommand)
-	if err := m.validateCommand(auditText, ns.connectionKey); err != nil {
-		return nil, err
-	}
-
-	cfg := m.configs[ns.connectionKey]
-	lintFindings, lintErr := m.checkCommandLint(opts.CmdString, LintModeFor(cfg, opts.LintMode))
-	if lintErr != nil {
-		return nil, lintErr
-	}
-
-	if err := m.stageUpload(ctx, ns.connectionKey, opts.Script); err != nil {
-		return nil, err
-	}
-
-	body := opts.CmdString
-	if opts.Directory != "" {
-		body = "cd -- " + shellQuote(opts.Directory) + " && " + opts.CmdString
-	}
-	if cfg != nil && cfg.CommandTemplate != "" {
-		body = applyCommandTemplate(cfg.CommandTemplate, body)
-	}
-
-	client, err := m.EnsureConnected(ctx, ns.connectionKey)
+	auditText, lintFindings, err := m.prepareBackgroundStart(ctx, ns, opts)
 	if err != nil {
-		return nil, err
+		return nil, withDetails(err, bgErrorDetails(opts.IdempotencyKey, sessionName, "validate", "rejected",
+			"fix the request or connection policy, then retry with the same idempotencyKey", nil))
 	}
-
-	usePty := cfg.GetPty()
-	if opts.Pty != nil {
-		usePty = *opts.Pty
-	}
-	script := buildBGStarterScript(bgJobSpec{
-		logPath:     ns.bgLogPath,
-		pidPath:     ns.bgPIDPath,
-		exitPath:    ns.bgExitPath,
-		headPath:    ns.bgHeadPath,
-		dropPath:    ns.bgDropPath,
-		body:        body,
-		pty:         usePty,
-		logMaxBytes: cfg.GetBackgroundLogMaxBytes(),
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	output, err := m.runDetachedExec(ctx, client, script, 15*time.Second)
+	client, script, err := m.buildBackgroundScript(ctx, ns, opts)
 	if err != nil {
-		return nil, err
+		return nil, withDetails(err, bgErrorDetails(opts.IdempotencyKey, sessionName, "connect", "rejected",
+			"fix the connection and retry with the same idempotencyKey", nil))
 	}
-
-	if pid := parseBGStartedPID(output); pid == 0 {
-		return nil, newToolError(CodeCommandExecutionError,
-			"background command failed to start: the job is not alive on the remote host (check the command and that the log file is writable)", false)
-	}
-
-	m.mu.Lock()
-	ns.background = true
-	ns.bgCommand = opts.CmdString
-	ns.bgOffset = 0
-	ns.bgRunning = true
-	m.mu.Unlock()
-	ns.resetIdleTimer(m)
-	m.recordAudit(ns.connectionKey, AuditRecord{
-		Tool:     "execute-command",
-		Command:  "[background] " + auditText,
-		Session:  sessionName,
-		Approval: opts.Approval,
-		Success:  true,
-	}, true)
-
-	m.mu.Lock()
-	info := m.sessionInfoLocked(ns)
-	m.mu.Unlock()
-	info.Lint = lintFindings
-	return info, nil
+	return m.submitBackgroundJob(ctx, ns, opts, client, script, auditText, lintFindings)
 }
 
 // bgJobSpec is everything the background starter needs: where the job writes,

@@ -39,7 +39,8 @@ AI 助手只看到四个 MCP 工具；本机进程负责 SSH，凭据不会进�
 
 ## ✨ 核心特性
 
-- **四个工具**：`list-servers` / `execute-command` / `session` / `file-transfer`；后台长任务是 `execute-command` 的 `background: true` 特殊模式，不是第五个工具
+- **五个工具**：`list-servers` / `execute-command` / `session` / `file-transfer` / `file-edit`；后台长任务是 `execute-command` 的 `background: true` 特殊模式
+- **配置热加载**：使用 `--config-file` 时默认监听文件内容变化（约 1 秒轮询），连接增删改自动生效，无需重启；`--hot-reload=false` 关闭
 - **远程执行**：懒连接 + keepalive、超时按远端 PID 杀进程组、默认不分配 PTY、后台任务断连存活可重附着
 - **输出处理**：ANSI 剥离、大输出落盘到本地（`.ssh-mcp-out/`），Agent 用 Read/Grep 查全文，不远程重跑
 - **文件传输**：原子落盘、去重、断点续传、目录递归、sha256 校验、进度通知

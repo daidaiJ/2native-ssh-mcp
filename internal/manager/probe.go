@@ -57,7 +57,7 @@ func (m *Manager) scheduleCapabilityProbe(key string) {
 	m.mu.Lock()
 	client := m.clients[key]
 	m.mu.Unlock()
-	cfg := m.configs[key]
+	cfg := m.configSnapshot(key)
 	if cfg != nil && !cfg.GetAutoProbe() {
 		m.setCapabilities(key, client, &RemoteCapabilities{Skipped: "autoProbe=false"})
 		logger.Info("Capability probe disabled for [%s] (autoProbe=false)", key)

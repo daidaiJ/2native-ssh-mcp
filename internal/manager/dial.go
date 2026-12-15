@@ -78,7 +78,7 @@ func (m *Manager) dial(ctx context.Context, key string, cfg *config.SSHConfig) (
 // layer changes: the returned client behaves like any direct connection.
 func (m *Manager) dialVia(ctx context.Context, key string, cfg *config.SSHConfig) (*ssh.Client, error) {
 	viaKey := m.resolveName(cfg.Via)
-	viaCfg := m.configs[viaKey]
+	viaCfg := m.configSnapshot(viaKey)
 
 	bastion, err := m.EnsureConnected(ctx, viaKey)
 	if err != nil {

@@ -66,6 +66,13 @@ type AuditRecord struct {
 	ErrorCode  string `json:"errorCode,omitempty"`
 	PrevHash   string `json:"prevHash,omitempty"`
 	Hash       string `json:"hash,omitempty"`
+	// File-edit audit fields (empty on older records; omitted from the
+	// canonical hash JSON when empty so existing chains verify unchanged).
+	RemotePath   string `json:"remotePath,omitempty"`
+	ChangeID     string `json:"changeId,omitempty"`
+	BeforeSha256 string `json:"beforeSha256,omitempty"`
+	AfterSha256  string `json:"afterSha256,omitempty"`
+	Mode         string `json:"mode,omitempty"`
 }
 
 // canonicalJSON renders the record with a fixed field set, sorted keys and
@@ -86,6 +93,17 @@ func (r AuditRecord) canonicalJSON() ([]byte, error) {
 		"success":    r.Success,
 		"errorCode":  r.ErrorCode,
 		"prevHash":   r.PrevHash,
+	}
+	for k, v := range map[string]string{
+		"remotePath":   r.RemotePath,
+		"changeId":     r.ChangeID,
+		"beforeSha256": r.BeforeSha256,
+		"afterSha256":  r.AfterSha256,
+		"mode":         r.Mode,
+	} {
+		if v != "" {
+			m[k] = v
+		}
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -143,6 +161,10 @@ type CommandLog struct {
 	file        *os.File
 	pending     []AuditRecord
 	flushTimer  *time.Timer
+	// retired marks a log replaced by a config reload. Retire flushes and
+	// closes it; later writes through a stale pointer are ignored instead
+	// of reopening the file.
+	retired bool
 }
 
 // NewCommandLog opens (or creates) the audit log at <dir>/<name>.jsonl.
@@ -254,6 +276,9 @@ func (cl *CommandLog) Add(e CommandLogEntry) {
 func (cl *CommandLog) AddAudit(r AuditRecord, toWindow bool) {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
+	if cl.retired {
+		return
+	}
 	ts := time.Now()
 	if r.TS != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, r.TS); err == nil {
@@ -319,6 +344,10 @@ func (cl *CommandLog) Flush() {
 func (cl *CommandLog) Close() {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
+	cl.closeLocked()
+}
+
+func (cl *CommandLog) closeLocked() {
 	cl.flushLocked()
 	if cl.flushTimer != nil {
 		cl.flushTimer.Stop()
@@ -328,6 +357,18 @@ func (cl *CommandLog) Close() {
 		_ = cl.file.Close()
 		cl.file = nil
 	}
+}
+
+// Retire flushes and closes a log that a configuration reload replaced or
+// removed, and ignores any further writes that still hold its pointer.
+func (cl *CommandLog) Retire() {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if cl.retired {
+		return
+	}
+	cl.retired = true
+	cl.closeLocked()
 }
 
 // flushLocked seals, links and writes every pending record as one batch.
@@ -459,6 +500,41 @@ func (cl *CommandLog) rotateLocked() error {
 	cl.fileBytes = 0
 	cl.fileLines = 0
 	return nil
+}
+
+// Reconfigure applies hot-reloaded window/flush settings to a live log
+// without reopening its file (a concurrent close/reopen could race the hash
+// chain). Callers hold a pointer already published in the manager table.
+func (cl *CommandLog) Reconfigure(size int, onlySuccess bool, flushMs int) {
+	if cl == nil {
+		return
+	}
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if cl.retired {
+		return
+	}
+	if flushMs < 0 {
+		flushMs = 0
+	}
+	cl.size = size
+	cl.onlySuccess = onlySuccess
+	oldFlush := cl.flushMs
+	cl.flushMs = flushMs
+	if cl.size > 0 && len(cl.items) > cl.size {
+		cl.items = cl.items[len(cl.items)-cl.size:]
+	}
+	if cl.flushTimer != nil && oldFlush != flushMs {
+		cl.flushTimer.Stop()
+		cl.flushTimer = nil
+	}
+	if len(cl.pending) > 0 {
+		if flushMs == 0 {
+			cl.flushLocked()
+		} else if cl.flushTimer == nil {
+			cl.flushTimer = time.AfterFunc(time.Duration(flushMs)*time.Millisecond, cl.flushTimerFired)
+		}
+	}
 }
 
 // Recent returns a copy of the last n entries (oldest first). With

@@ -42,6 +42,7 @@ func registerExecuteCommand(s *server.MCPServer, m *manager.Manager) {
 		sessionName, _ := args["sessionName"].(string)
 		connectionName, _ := args["connectionName"].(string)
 		background, _ := args["background"].(bool)
+		idempotencyKey, _ := args["idempotencyKey"].(string)
 
 		// Resolved before anything can fail: a request rejected during
 		// validation still names the host it was aimed at, and the same
@@ -78,7 +79,7 @@ func registerExecuteCommand(s *server.MCPServer, m *manager.Manager) {
 		opts.Approval = approval
 
 		if background {
-			res, err := handleBackgroundCommand(ctx, m, req, id, directory, sessionName, connectionName, approval)
+			res, err := handleBackgroundCommand(ctx, m, req, id, directory, sessionName, connectionName, approval, idempotencyKey)
 			return appendNote(res, note), err
 		}
 
@@ -105,7 +106,7 @@ func registerExecuteCommand(s *server.MCPServer, m *manager.Manager) {
 // log path to poll with session action=read instead of burning a long
 // synchronous timeout. id is the caller's default-route identity, resolved
 // before the throwaway session name below is generated.
-func handleBackgroundCommand(ctx context.Context, m *manager.Manager, req *executeRequest, id manager.ConnectionIdentity, directory, sessionName, connectionName string, approval string) (*mcp.CallToolResult, error) {
+func handleBackgroundCommand(ctx context.Context, m *manager.Manager, req *executeRequest, id manager.ConnectionIdentity, directory, sessionName, connectionName string, approval, idempotencyKey string) (*mcp.CallToolResult, error) {
 	if sessionName == "" {
 		sessionName = randomSessionName()
 	}

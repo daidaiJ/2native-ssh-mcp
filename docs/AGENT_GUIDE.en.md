@@ -17,6 +17,8 @@ SSH-based MCP server (Go). Remote command execution + file transfer as MCP tools
 | `directory` | string | | Working dir (`cd -- '<dir>' && ...`); the only way to set the CWD in argv mode |
 | `connectionName` | string | | Name or alias from list-servers; **required** unless a connection named `default` exists |
 | `timeout` | number | | ms; overrides `commandTimeoutMs` (default 120000) |
+| `background` | boolean | | Run detached; returns `sessionName`/`logPath` immediately |
+| `idempotencyKey` | string | | Background only; 1-128 bytes. Same key + same command/directory returns the existing job (`reused=true`), different command → `IDEMPOTENCY_CONFLICT`, closed job → `JOB_PURGED`. Uncertain submits carry `submissionState:"unknown"` and paths |
 
 `lintMode`, `scriptCleanup`, `pty` and the keep-alive window are **connection settings** (see the config table in [HUMAN_GUIDE](HUMAN_GUIDE.en.md)), not tool parameters: they are configured once and stay put, so passing them per call only costs tokens.
 
@@ -61,6 +63,7 @@ One tool, `action` param. Progress via `notifications/progress` when client send
 | `connectionName` | string | | Name or alias from list-servers; **required** unless a connection named `default` exists |
 | `force` | boolean | | Skip dedup/resume, full transfer |
 
+- **Symlink targets are rejected** (remote/local download target and `.part` paths are Lstat-checked). Existing file modes are preserved; new remote files start at `0600`, new local downloads at `0600` (`0755` when the remote is executable); temp files are created `0600`.
 - **Dedup**: destination matches (size+mtime) → skipped. **Resume**: partial destination → continue. Download = temp + atomic rename, stamps remote mtime.
 - Growing source: tail appended after main copy.
 - Concurrent SFTP (16×32 KB per file by default; `sftpConcurrency`/`sftpChunkSize` per connection). Directory transfers move several files at once (`sftpFileConcurrency`, default 4; per connection or `$global`), so a tree of small files is not serialized behind per-file round trips. Single-file transfers verify sha256 on both sides by default; `sftpVerifyChecksum: false` skips that full remote read at the cost of the content check.
@@ -69,6 +72,24 @@ One tool, `action` param. Progress via `notifications/progress` when client send
 - **Omitting `connectionName` (routed via the `default` connection)** marks the success response like execute-command: the first text line is `connection=default host=<ip> port=<port> aliases=<...>`, and the JSON gains `connection`/`host`/`port`/`aliases` fields; a failed transfer carries them too.
 - `\xNN` escapes and a `nonUtf8: true` flag in the output mean the remote output was not valid UTF-8 (e.g. GBK); convert remotely with `iconv -f gbk` for readable text.
 - Local path outside the `localPathMode` scope → `LOCAL_PATH_NOT_ALLOWED` with a scope message ("not within the allowed local paths for this connection"); a `..` escape is reported separately as "Path traversal rejected".
+
+### file-edit
+Read, atomically patch, or roll back a small remote UTF-8 text file (max 256 KiB) over SFTP (exec mode only).
+
+| Param | Type | Req | Notes |
+|---|---|---|---|
+| `action` | string | ✅ | `read` / `patch` / `rollback` |
+| `remotePath` | string | ✅ | Absolute POSIX path; symlinks and directories rejected |
+| `connectionName` | string | | Name or alias; default rule as execute-command |
+| `ifSha256` | string | patch ✅ | Raw sha256 from `read`; mismatch → `FILE_CONFLICT` before writes |
+| `patch` | string | patch ✅ | Single-file unified diff, exact line matching only |
+| `changeId` | string | rollback ✅ | Change id returned by `patch` |
+| `idempotencyKey` | string | | Optional patch key; same params → `reused=true`, different → `IDEMPOTENCY_CONFLICT` |
+
+- `read` returns raw `sha256`, `mode`, `size`, `text`. Non-UTF-8 or >256 KiB fails (`FILE_NOT_UTF8`/`FILE_TOO_LARGE`). With `redactSecrets: true`, text is redacted while the hash stays raw, and `patch` is rejected until redaction is reversible.
+- `patch` writes a same-directory hidden temp (chmod 0600 first), verifies its sha256, re-checks target hash+mode, atomically renames (preserving mode), and verifies again. Target changes → `FILE_CONFLICT`; uncertain rename → `REMOTE_STATE_UNKNOWN` (inspect before retrying).
+- Backups live in the local state dir (default `.ssh-mcp-state`, override `--state-dir` or `$global.stateDir`; dir 0700/file 0600, 7-day TTL, bounded) and **may contain plaintext secrets**. `rollback` restores only when the remote still matches the patch's after-hash and mode; repeated rollback is idempotent.
+- `approvalMode: "ask-destructive"` gates `patch`/`rollback` via elicitation showing the path and diff/changeId. Audit records carry path, changeId, hashes and mode, never content.
 
 ### list-servers
 No args. Returns **servers** (metadata, status, last few recorded commands) and **active sessions**. Call first to pick `connectionName` or `sessionName` — the recent-command history also helps resume context from a previous session. **readOnly**.
@@ -80,7 +101,7 @@ One tool, `action` param. Exec-mode connections only.
 
 | action | Required | Notes |
 |---|---|---|
-| `open` | `sessionName`, `connectionName` (new) | Idempotent; `background=true` + `cmdString` starts long-running job |
+| `open` | `sessionName`, `connectionName` (new) | Idempotent; `background=true` + `cmdString` starts a long-running job; optional `idempotencyKey` |
 | `read` | `sessionName` | Poll background log; optional `maxBytes`, `offset` (negative/omitted = continue, `0` = re-read from start), `waitMs` (block up to 30s for new output or job exit). `offset`/`totalBytes` are absolute (counted from the job's first byte); once the remote log has been trimmed the header also reports `droppedBytes`/`logMaxBytes` and the body carries the kept beginning, an omission marker and the newest bytes |
 | `close` | `sessionName` | Stop background job, release shell (**idempotent** — closing an already-closed session succeeds) |
 | `list` | — | All sessions; optional `connectionName` filter |
@@ -119,6 +140,7 @@ session(action=close, sessionName=deploy)
   "$global": {
     "allowInsecureConfigPerms": true,
     "resultFormat": "text",                // default for every connection: "text" (default) or "json"
+    "stateDir": ".ssh-mcp-state",          // local registry + file-edit backups
     "backgroundLogMaxBytes": 8388608       // default remote-log cap for background sessions
   },
   "dev": {
@@ -194,6 +216,10 @@ Config file permission check on startup (Unix `0600`/`0700`; Windows ACL). Overr
 Output is **spilled to a local file** when stdout+stderr reach `outputSpillThreshold` (default 8 KiB): the result then only carries a short notice, the absolute path, size/line counts and a head+tail preview (first 8 and last 4 lines) — Read/Grep **that local file**, do not re-run the command or `cat` it remotely. Below the threshold, output ≥4 KiB is light-compressed. See [SECURITY.en.md](../SECURITY.en.md).
 
 Secret redaction (Bearer tokens, PEM blocks, `password=`/`token=` lines) is **opt-in** via `"redactSecrets": true` — it is off by default because scanning secret-bearing output is expensive. When it is on, spilled files contain redacted content only.
+
+## Config hot reload
+
+With `--config-file`, changes are watched by default (`--hot-reload=false` disables): the file content digest is polled about once a second, re-parsed/validated with the same rules as startup, and the connection table is published atomically. Added connections are usable immediately; removed connections are disconnected and their named sessions dropped; changed transport settings (host/port/credentials/via/proxy/algorithms/host key/keepalive) disconnect the live connection and sessions reattach on next use; policy/output/annotation/log-window edits apply without disconnecting. Invalid edits are logged and leave the old config running. `$global.resultFormat` reloads; `--http-addr`/`--http-token`/`$global.httpAddr`/`httpToken` and `--state-dir` require a restart. Existing audit logs are reconfigured in place rather than reopened, preserving the hash chain.
 
 ## Deployment
 

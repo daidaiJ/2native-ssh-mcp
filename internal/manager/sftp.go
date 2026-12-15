@@ -198,6 +198,42 @@ func (m *Manager) TransferFile(ctx context.Context, action, localPath, remotePat
 	return result, nil
 }
 
+// isSFTPNotExist reports whether an SFTP error means the path is absent.
+func isSFTPNotExist(err error) bool {
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var statusErr *sftp.StatusError
+	return errors.As(err, &statusErr) && statusErr.Code == uint32(sftp.ErrSSHFxNoSuchFile)
+}
+
+// newFileMode returns the conservative mode for a newly created file:
+// executable files keep their execute bit (0755), everything else is 0600.
+func newFileMode(executable bool) os.FileMode {
+	if executable {
+		return 0o755
+	}
+	return 0o600
+}
+
+// lstatRemoteExisting returns the remote path's Lstat info, rejecting a
+// symlink so a transfer never replaces or follows a link silently. A missing
+// path returns (nil, false, nil).
+func lstatRemoteExisting(sftpClient *sftp.Client, path, what string) (os.FileInfo, bool, error) {
+	fi, err := sftpClient.Lstat(path)
+	if err != nil {
+		if isSFTPNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, classifySftpError("upload", path, path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, false, newToolError(CodeSFTPError,
+			fmt.Sprintf("Refusing to %s symlink path %s; replace the link with a regular file explicitly or choose another path", what, path), false)
+	}
+	return fi, true, nil
+}
+
 func isLocalDir(path string) bool {
 	if fi, err := os.Stat(path); err == nil {
 		return fi.IsDir()
@@ -812,12 +848,25 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 	resumed := false
 	var resumedFrom int64
 
-	remoteStat, statErr := sftpClient.Stat(remotePath)
-	if statErr == nil && remoteStat.IsDir() {
+	// The target is checked with Lstat first: a symlink is rejected instead
+	// of being silently replaced by the atomic rename. An existing regular
+	// file keeps its permission bits; a new file starts at 0600.
+	remoteStat, remoteExisted, statErr := lstatRemoteExisting(sftpClient, remotePath, "overwrite remote")
+	if statErr != nil {
+		return nil, statErr
+	}
+	if remoteExisted && remoteStat.IsDir() {
 		return nil, newToolError(CodeSFTPError,
 			fmt.Sprintf("Remote path is a directory, not a file: %s", remotePath), false)
 	}
-	if statErr == nil && !force {
+	if _, _, err := lstatRemoteExisting(sftpClient, partPath, "write partial for"); err != nil {
+		return nil, err
+	}
+	finalMode := os.FileMode(0o600)
+	if remoteExisted {
+		finalMode = remoteStat.Mode().Perm()
+	}
+	if remoteExisted && !force {
 		remoteSize := remoteStat.Size()
 		if remoteSize == total && remoteStat.ModTime().Unix() == localMtime.Unix() {
 			_ = sftpClient.Remove(partPath) // best-effort: drop a stale .part
@@ -865,6 +914,7 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 								}
 							}()
 						}
+						_ = copyClient.Chmod(partPath, 0o600)
 						partFile, err := copyClient.OpenFile(partPath, os.O_WRONLY)
 						if err == nil {
 							done, err = copyFile(ctx, localFile, partFile, partSize, total,
@@ -895,6 +945,12 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 		partFile, err = sftpClient.OpenFile(partPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 		if err != nil {
 			return nil, classifySftpError("upload", localPath, partPath, err)
+		}
+		if err := sftpClient.Chmod(partPath, 0o600); err != nil {
+			partFile.Close()
+			_ = sftpClient.Remove(partPath)
+			return nil, newToolError(CodeSFTPError,
+				fmt.Sprintf("Upload failed: cannot restrict permissions on %s: %v", partPath, err), false)
 		}
 		copyWorkers := cfg.SftpConcurrency
 		copyClient := sftpClient
@@ -954,6 +1010,13 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 	if st, statErr := localFile.Stat(); statErr == nil {
 		_ = sftpClient.Chtimes(partPath, st.ModTime(), st.ModTime())
 	}
+	// Apply the preserved target mode (or conservative 0600 for a new
+	// file) before the atomic rename so the committed file never appears
+	// with the server's default mode.
+	if err := sftpClient.Chmod(partPath, finalMode); err != nil {
+		return nil, newToolError(CodeSFTPError,
+			fmt.Sprintf("Upload failed: cannot set mode %04o on %s: %v", finalMode, partPath, err), true)
+	}
 
 	// Atomic move into place. posix-rename@openssh.com replaces the target
 	// without a clobber window; the plain rename fallback is used only when
@@ -987,9 +1050,13 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 func (m *Manager) download(ctx context.Context, sftpClient *sftp.Client, remotePath, localPath string,
 	cfg *config.SSHConfig, force bool, progress ProgressFunc) (*TransferResult, error) {
 
-	remoteStat, err := sftpClient.Stat(remotePath)
+	remoteStat, err := sftpClient.Lstat(remotePath)
 	if err != nil {
 		return nil, classifySftpError("download", localPath, remotePath, err)
+	}
+	if remoteStat.Mode()&os.ModeSymlink != 0 {
+		return nil, newToolError(CodeSFTPError,
+			fmt.Sprintf("Refusing to download remote symlink %s; resolve the link target explicitly and request that regular file", remotePath), false)
 	}
 	if remoteStat.IsDir() {
 		return nil, newToolError(CodeSFTPError,
@@ -998,15 +1065,25 @@ func (m *Manager) download(ctx context.Context, sftpClient *sftp.Client, remoteP
 	total := remoteStat.Size()
 	remoteMtime := remoteStat.ModTime()
 
-	if ls, statErr := os.Stat(localPath); statErr == nil && ls.IsDir() {
+	localStat, localErr := os.Lstat(localPath)
+	if localErr == nil && localStat.Mode()&os.ModeSymlink != 0 {
+		return nil, newToolError(CodeLocalFileWriteFailed,
+			fmt.Sprintf("Refusing to write through local symlink %s; replace the link with a regular file explicitly or choose another path", localPath), false)
+	}
+	if localErr == nil && localStat.IsDir() {
 		return nil, newToolError(CodeLocalFileWriteFailed,
 			fmt.Sprintf("Local path is a directory, not a file: %s", localPath), false)
+	}
+	localExisted := localErr == nil
+	localMode := newFileMode(remoteStat.Mode().Perm()&0o111 != 0)
+	if localExisted {
+		localMode = localStat.Mode().Perm()
 	}
 
 	start := time.Now()
 
 	if !force {
-		if localStat, err := os.Stat(localPath); err == nil &&
+		if localExisted &&
 			localStat.Size() == total && localStat.ModTime().Unix() == remoteMtime.Unix() {
 			return &TransferResult{
 				Action:     "download",
@@ -1021,7 +1098,7 @@ func (m *Manager) download(ctx context.Context, sftpClient *sftp.Client, remoteP
 	}
 
 	if !force {
-		if localStat, err := os.Stat(localPath); err == nil && localStat.Size() > 0 && localStat.Size() < total {
+		if localStat, err := os.Lstat(localPath); err == nil && localStat.Size() > 0 && localStat.Size() < total {
 			if localRO, err := os.Open(localPath); err == nil {
 				remoteRO, rerr := sftpClient.Open(remotePath)
 				match := false
@@ -1065,7 +1142,7 @@ func (m *Manager) download(ctx context.Context, sftpClient *sftp.Client, remoteP
 	}
 
 	tempPath := fmt.Sprintf("%s.tmp-%d-%d", localPath, os.Getpid(), time.Now().UnixNano())
-	tempFile, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	tempFile, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, newToolError(CodeLocalFileWriteFailed,
 			fmt.Sprintf("Failed to save file: %v", err), false)
@@ -1113,6 +1190,11 @@ func (m *Manager) download(ctx context.Context, sftpClient *sftp.Client, remoteP
 		os.Remove(tempPath)
 		return nil, newToolError(CodeLocalFileWriteFailed,
 			fmt.Sprintf("Failed to save file: %v", err), false)
+	}
+	if err := os.Chmod(tempPath, localMode); err != nil {
+		os.Remove(tempPath)
+		return nil, newToolError(CodeLocalFileWriteFailed,
+			fmt.Sprintf("Failed to set mode %04o on %s: %v", localMode, localPath, err), false)
 	}
 	if err := os.Rename(tempPath, localPath); err != nil {
 		os.Remove(tempPath)

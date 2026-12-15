@@ -17,6 +17,8 @@ SSH-based MCP server (Go). Remote command execution + file transfer as MCP tools
 | `directory` | string | | Working dir (`cd -- '<dir>' && ...`)；argv 模式下改工作目录的唯一手段 |
 | `connectionName` | string | | Name or alias from list-servers；**必填**，除非配置了名为 `default` 的连接 |
 | `timeout` | number | | ms; overrides `commandTimeoutMs` (default 120000) |
+| `background` | boolean | | Run detached, return `sessionName`/`logPath` immediately |
+| `idempotencyKey` | string | | Background only; optional 1-128 byte key. Same key + same command/directory returns the existing job (`reused=true`); different command → `IDEMPOTENCY_CONFLICT`; closed job → `JOB_PURGED`. Unknown submit returns `submissionState:"unknown"`, key/session/paths and `stage`/`admission`/`nextAction` |
 
 `lintMode`、`scriptCleanup`、`pty`、保活时长都是**连接配置项**（见 [HUMAN_GUIDE](HUMAN_GUIDE.md) 的配置表），不作为工具参数暴露：这些值配一次就长期有效，agent 每次显式传只是徒增 token。
 
@@ -70,6 +72,25 @@ One tool, `action` param. Progress via `notifications/progress` when client send
 - 输出里的 `\xNN` 转义和 `nonUtf8: true` 标记表示远程输出不是有效 UTF-8（如 GBK）；需要可读文本时远程 `iconv -f gbk` 转换。
 - Local path outside the `localPathMode` scope → `LOCAL_PATH_NOT_ALLOWED` with a scope message ("not within the allowed local paths for this connection"); a `..` escape is reported separately as "Path traversal rejected".
 
+### file-edit
+Small UTF-8 text files (≤ 256 KiB) over SFTP (exec mode only). One tool, `action` param: `read` | `patch` | `rollback`.
+
+| Param | Type | Req | Notes |
+|---|---|---|---|
+| `action` | string | ✅ | `read` / `patch` / `rollback` |
+| `remotePath` | string | ✅ | Absolute POSIX path under `allowedRemotePaths` if configured; symlinks/directories are rejected |
+| `connectionName` | string | | Name or alias; same default rule as execute-command |
+| `ifSha256` | string | patch ✅ | 64-hex sha256 from `read`; mismatch → `FILE_CONFLICT` before any write |
+| `patch` | string | patch ✅ | Single-file unified diff; exact context match, no fuzzy apply; multi-file diffs rejected |
+| `changeId` | string | rollback ✅ | `changeId` returned by `patch` |
+| `idempotencyKey` | string | | Optional for patch; same key + same path/ifSha256/patch returns the recorded result (`reused=true`), different params → `IDEMPOTENCY_CONFLICT` |
+
+- `read` returns raw `sha256`, `mode` (e.g. `"0644"`), `size`, `text`; non-UTF-8 or >256 KiB fails (`FILE_NOT_UTF8` / `FILE_TOO_LARGE`). With `redactSecrets: true`, `text` is redacted (`redacted: true`) while `sha256` stays the raw hash; **`patch` is rejected on such connections** until redaction is reversible.
+- `patch` flow: read target + hash check → apply diff → write same-directory hidden temp (chmod 0600 then write) → verify temp sha256 → re-read target hash+mode → `posix-rename` (preserving original mode) → verify final hash+mode. Target changes → `FILE_CONFLICT`; rename outcome unconfirmed → `REMOTE_STATE_UNKNOWN` with `changeId`/hashes, do not blindly retry.
+- Backup: local state dir (default `.ssh-mcp-state`, `--state-dir` or `$global.stateDir`; directory 0700, files 0600, 7-day TTL, bounded count/bytes), stored **before** commit. **Backups may contain plaintext secrets** — protect the state dir like credentials.
+- `rollback` restores the backup only if the remote file still matches `afterSha256`+mode (else `FILE_CONFLICT`); repeating rollback after success is idempotent. `approvalMode: "ask-destructive"` gates `patch`/`rollback` with an elicitation showing path + diff preview (or changeId for rollback); decline/timeout → no modification.
+- Audit records carry `remotePath`, `changeId`, `beforeSha256`, `afterSha256`, `mode` (never file content).
+
 ### list-servers
 无参数。返回**服务器**（元数据、状态、最近几条已记录命令）与**活动会话**。先调它来选 `connectionName` 或 `sessionName`——最近命令历史也有助于从上一个会话恢复上下文。**readOnly**。
 
@@ -80,7 +101,7 @@ One tool, `action` param. Exec-mode connections only.
 
 | action | Required | Notes |
 |---|---|---|
-| `open` | `sessionName`, `connectionName` (new) | Idempotent; `background=true` + `cmdString` starts long-running job |
+| `open` | `sessionName`, `connectionName` (new) | Idempotent; `background=true` + `cmdString` starts long-running job; optional `idempotencyKey` (1-128 bytes) for idempotent start/persistence |
 | `read` | `sessionName` | Poll background log; optional `maxBytes`, `offset` (negative/omitted = continue, `0` = re-read from start), `waitMs` (block up to 30s for new output or job exit). `offset`/`totalBytes` are absolute (counted from the job's first byte); once the remote log has been trimmed the header also reports `droppedBytes`/`logMaxBytes` and the body carries the kept beginning, an omission marker and the newest bytes |
 | `close` | `sessionName` | Stop background job, release shell (**idempotent** — closing an already-closed session succeeds) |
 | `list` | — | All sessions; optional `connectionName` filter |
@@ -89,7 +110,7 @@ One tool, `action` param. Exec-mode connections only.
 
 **Long tasks: `execute-command` with `background: true`** detaches the command via a background session and returns `sessionName` + `logPath` immediately (a random `bg-*` session is created if none given). Poll with `session action=read` (`waitMs` blocks for new output instead of returning empty). Equivalent: `session action=open` with `background=true` + `cmdString`. Add the connection's `"pty": true` for jobs that require a TTY (wrapped in `script`, exit code preserved). Do NOT `nohup ... &` or `setsid` through a foreground `execute-command` — those die with the exec channel. Background jobs are started detached (no PTY, new session) and **survive connection drops**; after a drop the session shows `disconnected=true` and `read`/`execute-command` reconnect automatically. Only `action=close` kills the remote job.
 
-**Finished background jobs keep their session** (and remote log) for 60 min — `close` it to release. `read` returns `logPath` (remote log) and `exitCode` once the job finished; `offset=0` re-reads from the start. Sessions live in memory only: a stdio process exit loses them (the remote log survives at `logPath`); a resident HTTP daemon keeps them across conversations. Re-opening `background=true` on a finished session is rejected with the `logPath` — `close` first, or read the old log. **If the connection is down, `close` cannot confirm the remote job stopped**: the session stays listed with `orphaned=true` and the close returns a retriable error — retry `close` after the connection is back. BG log/pid/exit files use a one-time random suffix (`/tmp/.2native-ssh-mcp-<name>-<id>.log`); always use the returned `logPath`, never guess a fixed path. The remote log is **capped** (connection's `backgroundLogMaxBytes`, default 8 MiB): past the cap the oldest bytes are trimmed and counted (`droppedBytes`), while the first 64 KiB of the output stay available, so a chatty job cannot fill the remote `/tmp` — a read that lands in the trimmed region returns the kept beginning, an omission marker and the newest bytes. A read cut short by `maxBytes` reports `truncated: true` and `remainingBytes`, and says so in the text header and trailing note — continue from the returned `offset` instead of assuming the chunk is everything.
+**Finished background jobs keep their session** (and remote log) for 60 min — `close` it to release. `read` returns `logPath` (remote log) and `exitCode` once the job finished; `offset=0` re-reads from the start. Shell channels and CWD are in-memory; **background job records persist** in the local state dir (default `.ssh-mcp-state`, `--state-dir` / `$global.stateDir`): after a restart `session action=list/read/close` rebuilds the logical background session from the registry (command hash + paths only, no command body; 7-day TTL cleanup), and an `idempotencyKey` retry returns the existing job (`reused=true`). Unknown start responses carry `submissionState:"unknown"`, `idempotencyKey`, `sessionName`, paths and `stage`/`admission`/`nextAction`: retry with the same key to check/take over rather than launching a duplicate. Re-opening `background=true` on a finished session is rejected with the `logPath` — `close` first, or read the old log. Background reads redact statefully (incomplete trailing line/PEM held until the next read; >64 KiB unbroken line masked; UTF-8 rune boundaries preserved; `offset` remains raw-byte based). **If the connection is down, `close` cannot confirm the remote job stopped**: the session stays listed with `orphaned=true` and the close returns a retriable error — retry `close` after the connection is back. BG log/pid/exit files use a one-time random suffix (`/tmp/.2native-ssh-mcp-<name>-<id>.log`); always use the returned `logPath`, never guess a fixed path. The remote log is **capped** (connection's `backgroundLogMaxBytes`, default 8 MiB): past the cap the oldest bytes are trimmed and counted (`droppedBytes`), while the first 64 KiB of the output stay available, so a chatty job cannot fill the remote `/tmp` — a read that lands in the trimmed region returns the kept beginning, an omission marker and the newest bytes. A read cut short by `maxBytes` reports `truncated: true` and `remainingBytes`, and says so in the text header and trailing note — continue from the returned `offset` instead of assuming the chunk is everything.
 
 ### execute-command (with optional session)
 | Param | Notes |
@@ -119,7 +140,8 @@ session(action=close, sessionName=deploy)
   "$global": {
     "allowInsecureConfigPerms": true,
     "resultFormat": "text",                // 所有连接的默认输出形态："text"（默认）或 "json"
-    "backgroundLogMaxBytes": 8388608       // 后台会话远端日志的默认上限
+    "backgroundLogMaxBytes": 8388608,      // 后台会话远端日志的默认上限
+    "stateDir": ".ssh-mcp-state"           // 本地状态目录：后台任务登记表、file-edit 备份（--state-dir 优先）
   },
   "dev": {
     "host": "10.0.0.1", "port": 22, "username": "root",
@@ -194,6 +216,15 @@ Config file permission check on startup (Unix `0600`/`0700`; Windows ACL). Overr
 Output is **spilled to a local file** when stdout+stderr reach `outputSpillThreshold` (default 8 KiB): the result then only carries a short notice, the absolute path, size/line counts and a head+tail preview (first 8 and last 4 lines) — Read/Grep **that local file**, do not re-run the command or `cat` it remotely. Below the threshold, output ≥4 KiB is light-compressed. See [SECURITY.md](../SECURITY.md).
 
 Secret redaction (Bearer tokens, PEM blocks, `password=`/`token=` lines) is **opt-in** via `"redactSecrets": true` — it is off by default because scanning secret-bearing output is expensive. When it is on, spilled files contain redacted content only.
+
+## Config hot reload
+
+使用 `--config-file` 时默认开启（`--hot-reload=false` 关闭）：约每 1 秒按内容摘要检查配置文件，变化后重新走与启动相同的解析/校验/权限检查，再原子发布新连接表（`Manager.ReloadConfigs`）。
+
+- **新增连接**立即可用；**删除连接**会断开并从会话表移除其命名会话；**修改连接**时，凭据/主机/端口/跳板/代理/算法/host key/保活等传输层变化会断开现有连接（命名会话保留为 `disconnected`，下次调用自动重连），纯策略/输出/审批/描述/别名/命令日志设置变化无需断连。
+- **校验失败**（JSON 语法、白名单正则、alias 冲突、`via` 非法、权限等）会记录错误并**保留旧配置**；修正文件后再次变化会重试。
+- `$global.resultFormat` 和 `$global` 默认值随重载生效；`--http-addr`、`--http-token`、`$global.httpAddr`/`httpToken` 需要重启 daemon（socket/鉴权中间件不热重建）；`$global.stateDir`/`--state-dir` 也只在启动时确定。
+- 命令日志与连接名绑定：同一连接的日志文件不会重开（窗口/刷盘设置原地更新，避免哈希链断裂）；删除连接会退役其日志，保留已有审计文件。
 
 ## Deployment
 

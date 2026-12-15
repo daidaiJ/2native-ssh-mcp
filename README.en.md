@@ -39,7 +39,8 @@ Docs are Chinese by default; the same-name `.en.md` files are the English versio
 
 ## ✨ Highlights
 
-- **Four tools**: `list-servers` / `execute-command` / `session` / `file-transfer`; background long-running work is a special mode of `execute-command` (`background: true`), not a fifth tool
+- **Five tools**: `list-servers` / `execute-command` / `session` / `file-transfer` / `file-edit`; background long-running work is a special mode of `execute-command` (`background: true`)
+- **Config hot reload**: with `--config-file`, file changes are watched by default (~1s polling) and connection add/change/remove applies without a restart; disable with `--hot-reload=false`
 - **Remote execution**: lazy connection + keepalive, timeouts kill the remote process group by PID, no PTY by default, background jobs survive disconnects and reattach
 - **Output handling**: ANSI stripped, large output spilled to local files (`.ssh-mcp-out/`) for the agent to Read/Grep instead of re-running remotely
 - **File transfer**: atomic landing, deduplication, resumable transfer, recursive directories, sha256 verification, progress notifications

@@ -44,6 +44,9 @@ const (
 	// logs, relative to the process working directory so a workspace agent
 	// can Grep it.
 	DefaultCommandLogDir   = ".ssh-mcp-logs"
+// DefaultStateDir is the local directory for the background-job recovery
+// registry and file-edit backups.
+DefaultStateDir = ".ssh-mcp-state"
 	DefaultHTTPAddr        = "127.0.0.1:8338"
 	DefaultSftpConcurrency     = 16
 	DefaultSftpChunkSize       = 32 * 1024

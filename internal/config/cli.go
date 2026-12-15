@@ -17,16 +17,18 @@ import (
 
 // Options holds the parsed command line options.
 type Options struct {
-	Configs                  map[string]*SSHConfig
+	Configs map[string]*SSHConfig
 	// ResultFormat is the $global resultFormat default ("" when unset). It is
 	// merged into every connection; this copy answers calls that name no
 	// connection at all, such as list-servers.
-	ResultFormat string
+	ResultFormat             string
 	ConfigFile               string
 	AllowInsecureConfigPerms bool
 	PreConnect               bool
-	Transport                string // "stdio" or "http"
-	HTTPAddr                 string
+	// HotReload watches the --config-file and applies changes without a restart.
+	HotReload bool
+	Transport string // "stdio" or "http"
+	HTTPAddr  string
 	// HTTPToken authenticates the /mcp endpoint when set. Required when the
 	// HTTP server listens on a non-loopback address (fail closed).
 	HTTPToken string
@@ -39,6 +41,9 @@ type Options struct {
 	// CommandLogOnlySuccess is the global default for recording only
 	// successful commands in the command log.
 	CommandLogOnlySuccess bool
+	// StateDir is the local directory for persistent background-job
+	// idempotency/recovery records and file-edit backups.
+	StateDir string
 	// CommandLogFlushMs overrides the audit-log flush policy (ms) for every
 	// connection, when the flag was given. nil = not set on the CLI.
 	// 0 = write-through (flush on every record).
@@ -58,6 +63,9 @@ type GlobalConfig struct {
 	// HTTPToken authenticates the /mcp endpoint (Bearer). Falls back to
 	// --http-token / SSH_MCP_HTTP_TOKEN when those are set.
 	HTTPToken string `json:"httpToken,omitempty"`
+	// StateDir overrides the local state directory (background job
+	// registry, file-edit backups).
+	StateDir string `json:"stateDir,omitempty"`
 	// HTTPAddr is the listen address of the HTTP daemon, used when
 	// --http-addr is not given; DefaultHTTPAddr applies when neither is set.
 	HTTPAddr string `json:"httpAddr,omitempty"`
@@ -130,6 +138,9 @@ Commands:
 
 Connection options:
   --config-file <path>             Load SSH server configs from a JSON file
+  --state-dir <dir>                Local directory for background-job recovery state
+                                   and file-edit backups (fallback: $global.stateDir;
+                                   default: .ssh-mcp-state)
   --ssh-config-file <path>         Read host aliases from SSH config (default: ~/.ssh/config)
   --ssh <config>                   Add an SSH config as JSON or legacy key=value pairs (repeatable)
   -h, --host <host>                SSH host or SSH config alias for single-host mode
@@ -158,6 +169,8 @@ Connection options:
                                    buffer (default 5000; buffer also flushes at 32 records;
                                    0 = write-through, every record written synchronously)
   --pre-connect                    Pre-connect to all SSH servers on startup
+  --hot-reload                     Watch --config-file and apply connection changes without
+                                   restarting (default: true; use --hot-reload=false to disable)
 
   --allow-insecure-config-perms    Skip config file permission checks (not recommended;
                                    also settable per file via "$global": {"allowInsecureConfigPerms": true})
@@ -202,9 +215,11 @@ func ParseArgs(args []string) (*Options, error) {
 		ptySet          bool
 		tryKeyboard     bool
 		preConnect      bool
+		hotReload       bool
 		commandLogSize  int
 		commandLogDir   string
 		commandLogOnly  bool
+		stateDir        string
 		transport       string
 		httpAddr        string
 		httpToken       string
@@ -244,8 +259,10 @@ func ParseArgs(args []string) (*Options, error) {
 	fs.BoolVar(&pty, "pty", false, "")
 	fs.BoolVar(&tryKeyboard, "try-keyboard", false, "")
 	fs.BoolVar(&preConnect, "pre-connect", false, "")
+	fs.BoolVar(&hotReload, "hot-reload", true, "")
 	fs.IntVar(&commandLogSize, "command-log-size", DefaultCommandLogSize, "")
 	fs.StringVar(&commandLogDir, "command-log-dir", "", "")
+	fs.StringVar(&stateDir, "state-dir", "", "")
 	fs.BoolVar(&commandLogOnly, "command-log-only-success", false, "")
 	var commandLogFlush int
 	fs.IntVar(&commandLogFlush, "command-log-flush-ms", DefaultCommandLogFlushMs, "")
@@ -260,7 +277,7 @@ func ParseArgs(args []string) (*Options, error) {
 
 	// Which flags were explicitly set. FlagSet.Visit is a synchronous walk
 	// over the flags that were set, so it has to run after Parse.
-	var httpAddrSet, commandLogFlushSet bool
+	var httpAddrSet, commandLogFlushSet, stateDirSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "pty":
@@ -269,6 +286,8 @@ func ParseArgs(args []string) (*Options, error) {
 			httpAddrSet = true
 		case "command-log-flush-ms":
 			commandLogFlushSet = true
+		case "state-dir":
+			stateDirSet = true
 		}
 	})
 
@@ -286,12 +305,14 @@ func ParseArgs(args []string) (*Options, error) {
 		Configs:                  map[string]*SSHConfig{},
 		AllowInsecureConfigPerms: allowInsecure,
 		PreConnect:               preConnect,
+		HotReload:                hotReload,
 		Transport:                transport,
 		HTTPAddr:                 httpAddr,
 		HTTPToken:                httpToken,
 		CommandLogSize:           commandLogSize,
 		CommandLogDir:            commandLogDir,
 		CommandLogOnlySuccess:    commandLogOnly,
+		StateDir:                 DefaultStateDir,
 	}
 	if commandLogFlushSet {
 		opts.CommandLogFlushMs = &commandLogFlush
@@ -320,11 +341,19 @@ func ParseArgs(args []string) (*Options, error) {
 		if !httpAddrSet && global.HTTPAddr != "" {
 			opts.HTTPAddr = global.HTTPAddr
 		}
+		if !stateDirSet && global.StateDir != "" {
+			stateDir = expandEnvVars(global.StateDir)
+		}
 		fileGlobal = *global
 		opts.ResultFormat = global.ResultFormat
 		opts.Configs = configs
 		opts.ConfigFile = configFile
 	}
+
+	if stateDir == "" {
+		stateDir = DefaultStateDir
+	}
+	opts.StateDir = ExpandHome(stateDir)
 
 	// Priority 2: --ssh parameters.
 	if len(opts.Configs) == 0 && len(sshParams) > 0 {
@@ -489,7 +518,8 @@ func parseGlobalConfig(raw any, global *GlobalConfig) error {
 	readers := []func(map[string]any) error{
 		globalBool("allowInsecureConfigPerms", &global.AllowInsecureConfigPerms),
 		globalString("httpToken", &global.HTTPToken),
-	globalHTTPAddr(&global.HTTPAddr),
+		globalString("stateDir", &global.StateDir),
+		globalHTTPAddr(&global.HTTPAddr),
 		globalString("approvalMode", &global.ApprovalMode),
 		globalStringSlice("approvalPatterns", &global.ApprovalPatterns),
 		globalStringSlice("approvalExemptPatterns", &global.ApprovalExemptPatterns),

@@ -32,9 +32,12 @@ func (m *Manager) ReadSessionOutput(ctx context.Context, sessionName string, max
 	// arrive, the job exits, or the wait budget runs out.
 	for {
 		time.Sleep(bgWaitPollInterval)
-		prev := out.Offset
 		out, err = m.readSessionOutputOnce(ctx, sessionName, maxBytes, -1)
-		if err != nil || out.Output != "" || !out.Running || out.Offset != prev {
+		// An empty Output with Running=true means the stateful
+		// redactor/UTF-8 carry is holding an incomplete line or rune;
+		// keep polling rather than returning an empty chunk just because
+		// the raw offset advanced.
+		if err != nil || out.Output != "" || !out.Running {
 			return out, err
 		}
 		if !time.Now().Before(deadline) {
@@ -47,7 +50,20 @@ func (m *Manager) ReadSessionOutput(ctx context.Context, sessionName string, max
 func (m *Manager) readSessionOutputOnce(ctx context.Context, sessionName string, maxBytes, offset int64) (*SessionOutput, error) {
 	m.mu.Lock()
 	ns, ok := m.sessions[sessionName]
+	m.mu.Unlock()
 	if !ok {
+		return nil, newToolError(CodeCommandValidationFailed,
+			fmt.Sprintf("session %q not found", sessionName), false)
+	}
+	// Serialize reads for this session so the stream carry state advances
+	// in order. m.mu is taken again after acquiring bgReadMu; close never
+	// takes bgReadMu, so the lock order has no cycle.
+	ns.bgReadMu.Lock()
+	defer ns.bgReadMu.Unlock()
+
+	m.mu.Lock()
+	current, stillThere := m.sessions[sessionName]
+	if !stillThere || current != ns {
 		m.mu.Unlock()
 		return nil, newToolError(CodeCommandValidationFailed,
 			fmt.Sprintf("session %q not found", sessionName), false)
@@ -59,6 +75,7 @@ func (m *Manager) readSessionOutputOnce(ctx context.Context, sessionName string,
 	bgExitPath := ns.bgExitPath
 	bgHeadPath := ns.bgHeadPath
 	bgDropPath := ns.bgDropPath
+	stream := ns.bgState
 	if offset < 0 {
 		offset = ns.bgOffset
 	}
@@ -87,21 +104,24 @@ func (m *Manager) readSessionOutputOnce(ctx context.Context, sessionName string,
 		return nil, err
 	}
 
-	read := parseBGReadOutput(output)
-	// The agent's offset is absolute (counted from the first byte the job
-	// ever produced); bytes the remote side trimmed are simply already
-	// behind it.
+	return m.finishBGRead(ns, sessionName, connKey, bgLogPath, offset, stream, parseBGReadOutput(output)), nil
+}
+
+// finishBGRead turns one remote read into emitted text, advances the
+// per-session streaming carry state, and reports the raw byte offset.
+func (m *Manager) finishBGRead(ns *namedSession, sessionName, connKey, bgLogPath string, offset int64, stream bgReadState, read bgReadResult) *SessionOutput {
 	served := max(offset, read.dropped)
 	newOffset := served + int64(len(read.chunk))
-	m.mu.Lock()
-	ns.bgOffset = newOffset
-	ns.bgRunning = read.running
-	ns.bgExitCode = read.exitCode
-	m.mu.Unlock()
-	ns.resetIdleTimer(m)
-
-	cfg := m.configs[connKey]
-	text := read.chunk
+	cfg := m.configSnapshot(connKey)
+	redact := cfg != nil && cfg.GetRedactSecrets()
+	// Continue the carry state only when this read starts exactly where
+	// the previous one ended and the processing mode is unchanged. A
+	// seek, a trimmed gap or a head replay starts clean; combining stale
+	// withheld bytes with a different stream could misclassify secrets.
+	if !stream.active || stream.nextOffset != served || stream.redact != redact || read.head != "" {
+		stream = bgReadState{active: true, redact: redact}
+	}
+	raw := read.chunk
 	if read.head != "" {
 		var b strings.Builder
 		b.WriteString(read.head)
@@ -111,16 +131,42 @@ func (m *Manager) readSessionOutputOnce(ctx context.Context, sessionName string,
 		fmt.Fprintf(&b, "... [%d bytes of earlier output were dropped; the remote log keeps at most %d bytes] ...\n",
 			read.dropped, cfg.GetBackgroundLogMaxBytes())
 		b.WriteString(read.chunk)
-		text = b.String()
+		raw = b.String()
 	}
 	if cfg == nil || cfg.GetStripAnsi() {
-		text = stripANSI(text)
+		raw = stripANSI(raw)
 	}
-	text = normalizeCR(text)
-	// Redaction is opt-in (redactSecrets), matching the command result path.
-	if cfg != nil && cfg.GetRedactSecrets() {
-		text = redactCombinedOutput(text)
+	raw = normalizeCR(raw)
+	final := !read.running
+	var text string
+	if redact {
+		text = stream.redactor.Feed(raw, final)
+	} else {
+		text = stream.utf8.Feed(raw, final)
 	}
+	if cfg == nil || cfg.GetUtf8Sanitize() {
+		text, _ = sanitizeInvalidUTF8(text)
+	}
+	stream.nextOffset = newOffset
+	if final {
+		stream.active = false
+	}
+
+	m.mu.Lock()
+	ns.bgOffset = newOffset
+	ns.bgRunning = read.running
+	ns.bgExitCode = read.exitCode
+	ns.bgState = stream
+	if ns.submissionState != "" {
+		if read.exitCode != nil || !read.running {
+			ns.submissionState = bgStateFinished
+		} else if ns.submissionState != bgStateRunning {
+			ns.submissionState = bgStateRunning
+		}
+	}
+	m.mu.Unlock()
+	m.recordReadJobState(sessionName, read)
+	ns.resetIdleTimer(m)
 
 	return &SessionOutput{
 		SessionName:    sessionName,
@@ -134,7 +180,26 @@ func (m *Manager) readSessionOutputOnce(ctx context.Context, sessionName string,
 		Truncated:      read.remaining > 0,
 		RemainingBytes: read.remaining,
 		ExitCode:       read.exitCode,
-	}, nil
+	}
+}
+
+func (m *Manager) recordReadJobState(sessionName string, read bgReadResult) {
+	m.updateJobRecordBySession(sessionName, func(rec *bgJobRecord) bool {
+		if read.exitCode != nil || !read.running {
+			changed := rec.State != bgStateFinished || !sameExitCode(rec.ExitCode, read.exitCode)
+			rec.State = bgStateFinished
+			if read.exitCode != nil {
+				c := *read.exitCode
+				rec.ExitCode = &c
+			}
+			return changed
+		}
+		if rec.State != bgStateRunning {
+			rec.State = bgStateRunning
+			return true
+		}
+		return false
+	})
 }
 
 // buildBGReadScript builds a script that reports whether the job is running,

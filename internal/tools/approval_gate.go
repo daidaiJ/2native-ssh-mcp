@@ -55,9 +55,16 @@ func approvalGate(
 		return true, "", manager.ApprovalNone, nil
 	}
 
+	return requestConfirmation(ctx, srv, cfg, confirmationRequest(cfg, cmdString, reason))
+}
+
+// requestConfirmation sends an elicitation and applies the shared approval
+// semantics (accept/decline/timeout/fail-open) used by command and file-edit
+// gates.
+func requestConfirmation(ctx context.Context, srv *server.MCPServer, cfg *config.SSHConfig, req mcp.ElicitationRequest) (proceed bool, note string, outcome string, decline *mcp.CallToolResult) {
 	elicitationCtx, cancel := context.WithTimeout(ctx, elicitationTimeout)
 	defer cancel()
-	result, err := srv.RequestElicitation(elicitationCtx, confirmationRequest(cfg, cmdString, reason))
+	result, err := srv.RequestElicitation(elicitationCtx, req)
 	switch {
 	case err == nil:
 		if result.Action != mcp.ElicitationResponseActionAccept || confirmDeclined(result) {
@@ -98,24 +105,33 @@ func confirmationRequest(cfg *config.SSHConfig, cmdString, reason string) mcp.El
 	if cfg.Host != "" {
 		target = fmt.Sprintf("%q (host %s:%d)", cfg.Name, cfg.Host, cfg.Port)
 	}
+	message := fmt.Sprintf(
+		"Destructive command on SSH connection %s\n%s\nReason: %s\nAllow execution?",
+		target, truncateRunes(cmdString, 500), reason)
+	return confirmationRequestWithMessage(message)
+}
+
+func confirmationRequestWithMessage(message string) mcp.ElicitationRequest {
 	return mcp.ElicitationRequest{
 		Params: mcp.ElicitationParams{
-			Message: fmt.Sprintf(
-				"Destructive command on SSH connection %s\n%s\nReason: %s\nAllow execution?",
-				target, truncateRunes(cmdString, 500), reason),
-			RequestedSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"confirm": map[string]any{
-						"type":        "boolean",
-						"title":       "Allow execution",
-						"description": "true runs the command on the remote host",
-						"default":     true,
-					},
-				},
-				"required": []string{"confirm"},
+			Message:         message,
+			RequestedSchema: confirmationSchema(),
+		},
+	}
+}
+
+func confirmationSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"confirm": map[string]any{
+				"type":        "boolean",
+				"title":       "Allow execution",
+				"description": "true runs the action on the remote host",
+				"default":     true,
 			},
 		},
+		"required": []string{"confirm"},
 	}
 }
 
@@ -178,4 +194,27 @@ func wrapWithGate(ctx context.Context, srv *server.MCPServer, m *manager.Manager
 		cfg = m.ConfigFor("", connectionName)
 	}
 	return approvalGate(ctx, srv, cfg, cmdString)
+}
+
+// fileEditApprovalGate gates file-edit patch/rollback when the connection is
+// in ask-destructive mode. The prompt shows the remote path and a bounded
+// preview (the diff for patch; changeId/restore note for rollback).
+func fileEditApprovalGate(ctx context.Context, srv *server.MCPServer, m *manager.Manager, connectionName, action, remotePath, changeID, diffPreview string) (bool, string, string, *mcp.CallToolResult) {
+	cfg := m.ConfigFor("", connectionName)
+	if cfg == nil || cfg.ApprovalMode != config.ApprovalModeAskDestructive {
+		return true, "", manager.ApprovalAuto, nil
+	}
+	target := cfg.Name
+	if cfg.Host != "" {
+		target = fmt.Sprintf("%q (host %s:%d)", cfg.Name, cfg.Host, cfg.Port)
+	}
+	body := fmt.Sprintf("File edit on SSH connection %s\nAction: %s\nRemote path: %s\n",
+		target, action, remotePath)
+	if action == "patch" {
+		body += "Diff preview:\n" + truncateRunes(diffPreview, 1500) + "\n"
+	} else {
+		body += fmt.Sprintf("Restore local backup for changeId: %s\n", changeID)
+	}
+	body += "Allow this file modification?"
+	return requestConfirmation(ctx, srv, cfg, confirmationRequestWithMessage(body))
 }

@@ -161,6 +161,7 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 | `allowInsecureConfigPerms` | false | 跳过本配置文件的权限检查（等价于命令行 `--allow-insecure-config-perms`，但声明在文件内部；不推荐，仅开发用） |
 | `httpToken` | 空 | `/mcp` 的 Bearer token（优先级低于 `--http-token` 和 `SSH_MCP_HTTP_TOKEN`；支持 `${VAR}` 引用） |
 | `httpAddr` | 空 | HTTP daemon 的监听地址（优先级低于 `--http-addr`；不写则用 `127.0.0.1:8338`）。daemon 端口写在配置文件里，`install` 生成的 `autostart.vbs` 就不必再手工加端口 |
+| `stateDir` | `.ssh-mcp-state` | 本地状态目录：后台任务幂等/恢复登记表与 file-edit 备份（`--state-dir` 优先；注意备份可能含明文内容） |
 | `scriptCleanup` / `scriptInterpreter` / `lintMode` / `keepAliveMs` / `autoProbe` / `backgroundLogMaxBytes` / `resultFormat` / `sftpFileConcurrency` / `sftpVerifyChecksum` | 同上表 | 这些按连接配置项的全局默认值；连接级设置优先 |
 
 ## 连接本地 WSL
@@ -192,6 +193,15 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 - **文件放哪**：SFTP 落到 Linux 的 `/home`（ext4）是快路径。不要把构建目录放在 `/mnt/c`，也不要从 Windows 经 `\\\\wsl$\\` 扫整棵树（9P 跨文件系统，I/O 很慢）。
 - **PTY**：WSL 上跑 docker/npm/构建时建议该连接 `"pty": false`（与其它 Linux 目标相同）。
 
+## 配置热加载
+
+使用 `--config-file` 时默认开启（`--hot-reload=false` 关闭）：约每秒按内容摘要检查配置文件，变化后用与启动相同的解析/校验/权限检查重建连接表并原子发布，**无需重启**。
+
+- 新增连接立即可用；删除连接会断开并移除其命名会话（远端后台进程可能仍在运行，日志里会警告）；修改连接时，主机/端口/凭据/跳板/代理/算法/host key/保活等传输层变化会断开旧连接，命名会话保留为 `disconnected` 并在下次调用自动重连；白名单/黑名单、审批、输出、别名、描述、命令日志窗口等策略类变化即时生效且不断连。
+- 配置写错（JSON 语法、非法正则、alias 冲突、`via` 非法、文件权限不合规等）会记录错误并继续使用旧配置；改对后保存即重试。
+- `$global.resultFormat` 等默认值随重载生效；`--http-addr`、`--http-token`、`$global.httpAddr`/`httpToken` 以及 `--state-dir` 需要重启 daemon 才能改变。
+- 同一连接的审计日志不会因重载重新打开（窗口/刷盘参数原地更新），避免写入中的待刷盘记录破坏哈希链。
+
 ## 工具说明
 
 ### execute-command
@@ -203,6 +213,7 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 | `connectionName` | | 连接名或 list-servers 中的别名 |
 | `timeout` | | 超时（毫秒），默认取连接的 `commandTimeoutMs`（120000）；超时后按远端 PID 杀掉进程组 |
 | `background` | | `true` 时命令转入后台会话立即返回 `sessionName`/`logPath`，用 `session read` 轮询（分钟级任务用它，别调大 timeout） |
+| `idempotencyKey` | | 仅后台模式：可选 1–128 字节幂等键；同键同命令/目录返回已有任务（`reused=true`），换命令报 `IDEMPOTENCY_CONFLICT`，已关闭报 `JOB_PURGED`；启动结果不确定时错误带 `submissionState:"unknown"`、会话/日志路径以及 `stage`/`admission`/`nextAction`，重试同键即可核对/接管 |
 
 `pty`、`keepAlive`/`keepAliveDuration` 等「配一次长期不变」的开关已下推到连接配置（见配置表）：它们不再出现在工具参数里。
 
@@ -223,8 +234,30 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 - 上传**原子落盘**：先写同目录 `<目标>.part`，字节数校验通过后 posix-rename 替换目标；失败不触碰已有目标，`<目标>.part` 保留供续传（服务端不支持 posix-rename 且目标已存在时报错提示手动 mv）
 - 远端已有 `<目标>.part` 且头部匹配 → 从断点续传（并发写失败会截回已确认前缀再保留）；下载走临时文件 + 原子改名
 - 传输前即拒绝目录目标（`IsDir` 提前报错）
+- 符号链接目标明确拒绝（上传/下载远端目标、本地下载目标、`.part` 路径），不会静默穿过链接写入
+- 权限：覆盖已有文件保留其 mode；新建远端文件默认 `0600`；下载新文件保守 `0600`（远端可执行文件 `0755`）；上传/下载临时文件均以 `0600` 创建
 - 传输中源文件继续增长 → 自动补传尾部
 - 本地路径不在允许范围内（`localPathMode` 决定范围）→ `LOCAL_PATH_NOT_ALLOWED`，提示「not within the allowed local paths for this connection」；含 `..` 的路径逃逸单独报「Path traversal rejected」
+
+### file-edit
+
+小体积 UTF-8 文本文件（≤ 256 KiB）的读/改/回滚（仅 exec 模式，走 SFTP）。`action` 参数：`read` | `patch` | `rollback`。
+
+| 参数 | 必填 | 说明 |
+|---|---|---|
+| `action` | ✅ | `read` / `patch` / `rollback` |
+| `remotePath` | ✅ | 远端绝对路径（受 `allowedRemotePaths` 限制）；符号链接/目录直接拒绝 |
+| `connectionName` | | 连接名或别名；默认连接规则同 execute-command |
+| `ifSha256` | patch ✅ | 读取时拿到的 64 位十六进制 sha256；不匹配返回 `FILE_CONFLICT`，不写任何内容 |
+| `patch` | patch ✅ | 单文件 unified diff，上下文逐行精确匹配，不支持模糊应用/多文件 |
+| `changeId` | rollback ✅ | `patch` 返回的变更 ID |
+| `idempotencyKey` | | patch 可选幂等键；同键同参数返回已记录结果（`reused=true`），参数不同报 `IDEMPOTENCY_CONFLICT` |
+
+- `read` 返回原始 `sha256`、`mode`（如 `"0644"`）、`size`、`text`；非 UTF-8 或超过 256 KiB 直接失败（`FILE_NOT_UTF8` / `FILE_TOO_LARGE`）。连接开了 `redactSecrets` 时 `text` 被脱敏（`redacted: true`），`sha256` 仍是原文哈希，且 **patch 会被明确拒绝**（脱敏不可逆前不允许基于脱敏文本改文件）。
+- `patch` 流程：校验目标哈希 → 应用 diff → 同目录隐藏临时文件先 chmod 0600 再写入 → 校验临时文件 sha256 → 提交前重读目标哈希与 mode → `posix-rename` 原子替换（保留原 mode）→ 校验最终哈希与 mode。目标变了返回 `FILE_CONFLICT`；rename 结果不确定返回 `REMOTE_STATE_UNKNOWN`（带 `changeId`/哈希，别盲目重试）。
+- 备份：本地状态目录（默认 `.ssh-mcp-state`，可用 `--state-dir` 或 `$global.stateDir` 改；目录 0700、文件 0600、7 天过期、数量/容量上限），在提交前写入。**备份可能包含明文密钥**，请按凭据同等保护状态目录。
+- `rollback` 只在远端文件仍匹配 patch 后的 `afterSha256`+mode 时恢复备份，否则 `FILE_CONFLICT`；成功后重复 rollback 幂等。`approvalMode: "ask-destructive"` 下 `patch`/`rollback` 会弹窗确认（展示路径 + diff 预览 / changeId），拒绝或超时不修改文件。
+- 审计记录包含 `remotePath`、`changeId`、`beforeSha256`、`afterSha256`、`mode`（不记录文件内容）。
 
 ### list-servers
 
@@ -236,7 +269,7 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 
 | action | 说明 |
 |---|---|
-| `open` | 打开会话；`background=true` + `cmdString` 启动后台任务（连接配了 `"pty": true` 时为后台任务包一层 TTY） |
+| `open` | 打开会话；`background=true` + `cmdString` 启动后台任务（连接配了 `"pty": true` 时为后台任务包一层 TTY）；可选 `idempotencyKey`（1–128 字节）支持幂等启动与重启恢复 |
 | `read` | 轮询后台会话输出（`offset` 省略/负值=续读，`0`=从头重读；`waitMs` 无新输出时最多阻塞 30s 等数据或作业结束） |
 | `close` | 关闭会话并停止后台进程（**幂等**，可重复调用） |
 | `list` | 列出所有会话（可选 `connectionName` 过滤） |
@@ -251,7 +284,7 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 
 **长任务 / 无输出任务：用 `execute-command` 带 `background: true`（自动建 `bg-*` 会话并返回 `sessionName`/`logPath`），或 `session background=true` + `cmdString`；用 `read` 轮询（`waitMs` 阻塞等新输出，别空转）。不要在前台 `execute-command` 里跑 `nohup ... &` 或 `setsid`**——后者会随 exec 通道关闭而消亡。后台任务以无 PTY 的独立通道启动（新会话、脱离 sshd 进程组），**连接闪断后仍然存活**：断连后 `list-servers` 里会话显示 `disconnected=true`，`read` 或带 `sessionName` 的 `execute-command` 会自动重连；只有 `action=close` 才会杀掉远端后台进程。
 
-**后台作业结束后会话仍然保留**（含远端日志，60 分钟 retain TTL），必须 `close` 才释放；`close` 可重复调用。`read` 可带 `offset=0` 从头重读；返回 JSON 带 `logPath`（远端日志路径）和 `exitCode`（作业结束后）。会话只存在内存中：stdio 进程退出即丢失（远端日志仍在 `logPath`，可另行读取），常驻 HTTP daemon 才能跨对话保留。对已结束的会话重复 `open background=true` 会被拒绝并提示 `logPath`——先 `close` 或先读旧日志。**连接不可用时 `close` 无法确认远端作业已停**：会话会留在列表里并标记 `orphaned=true`（`background` 仍为 true），报可重试错误，等连接恢复后再 `close` 一次即可。后台日志/pid/exit 文件路径带一次性随机后缀（`/tmp/.2native-ssh-mcp-<会话名>-<id>.log` 等），`logPath` 字段始终给出实际路径。
+**后台作业结束后会话仍然保留**（含远端日志，60 分钟 retain TTL），必须 `close` 才释放；`close` 可重复调用。`read` 可带 `offset=0` 从头重读；返回 JSON 带 `logPath`（远端日志路径）和 `exitCode`（作业结束后）。shell/CWD 只在内存中；**后台任务记录会持久化**到本地状态目录（默认 `.ssh-mcp-state`，`--state-dir` / `$global.stateDir` 可改）：进程重启后 `session action=list/read/close` 与同 `idempotencyKey` 重试都能从登记表恢复逻辑会话（只存命令哈希和路径，不存命令正文；7 天后清理）。启动结果不确定时错误带 `submissionState:"unknown"`、`idempotencyKey`/`sessionName`/日志与 pid/exit 路径以及 `stage`/`admission`/`nextAction`，用同键重试核对或接管，别重复启动作业。后台读取的脱敏按流式计算：跨读取的半行/未闭合 PEM 块会被扣留到下一块或作业结束，超过 64 KiB 的无换行超长行整行遮挡，UTF-8 多字节字符跨块不会拆坏，`offset` 仍按原始字节计。对已结束的会话重复 `open background=true` 会被拒绝并提示 `logPath`——先 `close` 或先读旧日志。**连接不可用时 `close` 无法确认远端作业已停**：会话会留在列表里并标记 `orphaned=true`（`background` 仍为 true），报可重试错误，等连接恢复后再 `close` 一次即可。后台日志/pid/exit 文件路径带一次性随机后缀（`/tmp/.2native-ssh-mcp-<会话名>-<id>.log` 等），`logPath` 字段始终给出实际路径。
 
 **命令结果说明：**
 - 非 0 退出码是**正常结果**（不是错误）：成功结果是 JSON，看 `exitCode` / `status`（`ok`/`exited`）/ `stdout` / `stderr` 字段；只有校验失败、连不上、超时、输出超限、连接中断才报错误 JSON（带 `code`/`message`/`retriable` + 部分 `stdout`/`stderr`）

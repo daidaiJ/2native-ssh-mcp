@@ -52,6 +52,11 @@ type SessionInfo struct {
 	// Lint holds pre-execution lint findings (lintMode warn) from the
 	// command that started a background job. Set on the start response only.
 	Lint []string `json:"lint,omitempty"`
+	// IdempotencyKey/Reused/SubmissionState describe an idempotent
+	// background start or a recovered one.
+	IdempotencyKey  string `json:"idempotencyKey,omitempty"`
+	Reused          bool   `json:"reused,omitempty"`
+	SubmissionState string `json:"submissionState,omitempty"`
 }
 
 // namedSession is a persistent shell scoped by name; CWD and environment
@@ -92,6 +97,15 @@ type namedSession struct {
 	// orphaned is true when a close could not confirm the remote background
 	// job stopped; the session is kept in the map until a close succeeds.
 	orphaned bool
+	// bgReadMu serializes streaming background reads for this session so
+	// the redaction/UTF-8 carry state advances in order. bgState is guarded
+	// by m.mu, not this mutex alone.
+	bgReadMu sync.Mutex
+	bgState  bgReadState
+	// idempotencyKey/submissionState mirror the registry record for this
+	// session; guarded by m.mu.
+	idempotencyKey  string
+	submissionState string
 	// bgOpMu serializes a background start with close: two starts must not
 	// launch two jobs, and close must not delete the session mid-launch.
 	// Acquired before m.mu; never take m.mu first and then wait on this lock.
@@ -121,7 +135,7 @@ func (m *Manager) ensureShell(ctx context.Context, ns *namedSession) (*shellSess
 	if err != nil {
 		return nil, err
 	}
-	cfg := m.configs[ns.connectionKey]
+	cfg := m.configSnapshot(ns.connectionKey)
 	sh, err = newShellSession(client, cfg)
 	if err != nil {
 		return nil, err
@@ -163,7 +177,7 @@ func (m *Manager) RunInSession(ctx context.Context, sessionName, cmdString, dire
 		}
 	}
 
-	cfg := m.configs[ns.connectionKey]
+	cfg := m.configSnapshot(ns.connectionKey)
 	var lintFindings []string
 	if !opts.Prevalidated {
 		findings, lintErr := m.checkCommandLint(cmdString, LintModeFor(cfg, opts.LintMode))
@@ -254,6 +268,13 @@ func (m *Manager) CloseSession(ctx context.Context, sessionName string) error {
 	m.mu.Lock()
 	delete(m.sessions, sessionName)
 	m.mu.Unlock()
+	m.updateJobRecordBySession(sessionName, func(rec *bgJobRecord) bool {
+		if rec.State == bgStatePurged {
+			return false
+		}
+		rec.State = bgStatePurged
+		return true
+	})
 	if sh != nil {
 		sh.close()
 	}
@@ -394,7 +415,7 @@ func (m *Manager) runNamedShellCommand(ctx context.Context, ns *namedSession, cm
 		return CommandResult{}, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("session %q shell is not available (connection dropped); retry", ns.name), true)
 	}
-	cfg := m.configs[ns.connectionKey]
+	cfg := m.configSnapshot(ns.connectionKey)
 	maxOutput := 0
 	if cfg != nil {
 		maxOutput = cfg.MaxOutputBytes

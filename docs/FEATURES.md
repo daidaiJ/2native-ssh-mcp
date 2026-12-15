@@ -7,16 +7,20 @@
 ## 功能特性
 
 - **双传输模式**：stdio（MCP 客户端子进程）与 streamable HTTP（常驻服务）
-- **四个工具**（最小必要集，与上游 classfang 对齐 + 会话合并）：
+- **配置热加载**：`--config-file` 默认被监听（`--hot-reload=false` 关闭），按内容摘要轮询，改文件即原子替换连接表——校验失败保留旧配置并记录日志，下次变更自动重试；连接参数（主机/端口/认证/传输）变化会断开并按需重连，纯策略变化（白黑名单、审批、脱敏等）不断开现有连接；被移除的连接会清理其会话，命令日志原地重配或退休
+- **五个工具**（最小必要集，与上游 classfang 对齐 + 会话合并）：
   - `list-servers` — 服务器 + 活动会话一览
   - `execute-command` — 远程执行；可选 `sessionName` 在有状态会话中执行；`background: true` 把命令转入后台作业并立即返回 `sessionName`/`logPath`——**后台长任务是本工具的特殊模式**，不是单独的工具
   - `session` — 会话生命周期 `action=open|read|close|list`（后台日志轮询用 `read`，支持 `waitMs` 阻塞等新输出，免空转轮询）
-  - `file-transfer` — 上传/下载，带进度通知、去重、断点续传（续传打在远端 `<目标>.part` 上）；**目录递归传输**（自动建远端父目录，逐文件原子落盘，单文件失败不中断整批，结果聚合 `files`/`failed`）；上传原子落盘（同目录 `.part` + posix-rename，失败不截断已有目标）；单文件传输后 sha256 双端校验（远端无 `sha256sum` 标 `unverified`，mismatch 硬报错）
+  - `file-transfer` — 上传/下载，带进度通知、去重、断点续传（续传打在远端 `<目标>.part` 上）；**目录递归传输**（自动建远端父目录，逐文件原子落盘，单文件失败不中断整批，结果聚合 `files`/`failed`）；上传原子落盘（同目录 `.part` + posix-rename，失败不截断已有目标）；单文件传输后 sha256 双端校验（远端无 `sha256sum` 标 `unverified`，mismatch 硬报错）；单文件上传/下载用 `Lstat` 拒绝符号链接目标，已有目标保留原 mode，新文件默认 `0600`（远端可执行下载保留 `0755`）
+  - `file-edit` — `action=read|patch|rollback`：读远端 UTF-8 文本（≤256 KiB，返回 sha256/mode），严格单文件 unified diff 原子 patch（要求 `ifSha256`，哈希/mode 在 posix-rename 前复核；拒绝模糊上下文、多文件与 `redactSecrets=true` 的连接），按 `changeId` 回滚；改写前在 `stateDir/file-backups` 落本地备份（`0700`/`0600`，TTL 7 天，上限 200 条/64 MiB）；走破坏性审批弹窗（展示路径与 diff）并写入审计日志
 - **破坏性命令审批（MCP elicitation，可选）**：按连接配置 `approvalMode: "ask-destructive"`，`execute-command` 执行分类为破坏性的命令前向人类弹 elicitation 确认（拒绝/取消则不执行，并告知 agent 用户已拒绝）；分类器 = 内置规则 + `approvalPatterns`（用户扩展"要问"的）+ `approvalExemptPatterns`（用户豁免"不问"的，优先级最高），灰色地带完全由用户决定；客户端不支持 elicitation 时**fail-open**照常执行、结果附提示；`list-servers` 会标注每个连接的模式与客户端是否支持弹窗。见 [SECURITY.md 审批闸门](../SECURITY.md#审批闸门破坏性命令)
 - **Agent Skill**：[`skills/2native-ssh-mcp-helper`](../skills/2native-ssh-mcp-helper/SKILL.md)（安装配置）、[`skills/2native-ssh-mcp-agent`](../skills/2native-ssh-mcp-agent/SKILL.md)（远程执行防御与输出/token 策略）
 - **连接生命周期**：懒连接（首次调用才建立），执行后按连接配置 `keepAliveMs` 保活（默认 10 分钟，`-1` 执行完即断），空闲自动断开；执行中的命令受 in-flight 保护，不会被空闲/心跳误拆
 - **可靠性**：TCP keepalive + 应用层心跳（OpenSSH 语义：任意回复即存活，单 in-flight 发送）；前台超时按远端 PID 杀掉整个进程组（channel Signal 仅作补充，OpenSSH 经常忽略它）；exec 默认不分配 PTY（连接配置 `pty: true` 按需开启；后台任务同样按该配置决定是否经 `script` 包一层 TTY）；后台任务以无 PTY 独立通道启动（setsid 脱离会话），**连接闪断后仍存活**，会话可自动重连重附着；非 0 退出码是正常结果（看 `exitCode`），连接中断报 `SSH_CONNECTION_LOST`（`retriable=false`，带部分输出，不可盲目重放）；被中断的结果额外带 `executionState`（`started` = 命令已开始、结果未知；`unknown` = 断线，可能没开始/在跑/已结束）与 `guidance`（先核对远端状态再决定是否重试）；工具处理器 panic 被就地捕获成该次调用的错误响应，不会让请求悬空；HTTP 传输设了头/空闲超时与请求体上限
 - **会话保留**：后台作业结束后会话与远端日志保留 60 分钟，`read` 可 `offset=0` 重读（JSON 带 `logPath`/`exitCode`），`close` 幂等可重复调用；远端日志有上限（`backgroundLogMaxBytes`，默认 8 MiB），超限从最早处裁剪并计数（`read` 报 `droppedBytes`），输出开头 64 KiB 另行保留，读请求命中被裁剪区间时一次返回「保留开头 + 省略标记 + 最新输出」
+- **后台幂等与恢复**：后台任务的登记表持久化在本地状态目录（优先级 `--state-dir` > `$global.stateDir` > 默认 `.ssh-mcp-state`，目录 `0700`、文件 `0600`，TTL 7 天，只存命令哈希不存正文），重启后恢复逻辑会话；`idempotencyKey` 同键同命令返回 `reused=true`，同键不同命令报 `IDEMPOTENCY_CONFLICT`，已被清理报 `JOB_PURGED`；提交阶段异常返回 `submissionState=unknown` 与 `stage`/`admission`/`nextAction`，提示先核对远端状态
+- **流式读取安全**：`session action=read` 的脱敏与 UTF-8 清洗跨 chunk 保持状态——被切断的密钥/PEM 块与多字节 rune 不会被漏脱敏或误报；超长行（>64 KiB）整行遮挡；seek、裁剪缺口与 head 重放会自动重置流式状态
 - **输出处理**：默认剥离 ANSI 转义序列（颜色/进度条，`stripAnsi: false` 可关）；大输出分层处理——≥4KB 头尾摘要压缩（`outputCompressLight`/`outputCompressThreshold`），≥8KB（`outputSpillThreshold`，`-1` 关闭）把完整输出落盘到本地目录（默认 `.ssh-mcp-out/`，`outputSpillDir` 可改，保留最近 32 个），MCP 结果只留通知+头 8 行/尾 4 行的预览（失败信息在尾部），Agent 用本地 Read/Grep 查看全文，不必远程重跑
 - **截断显式可见**：命中 `maxOutputBytes` 时错误 JSON 带 `truncated: true` 与 `clippedBytes`、消息写明返回内容不完整；轻压缩正文标注省略行数并说明输出不完整；落盘预览标注「不是完整输出」；`session action=read` 被 `maxBytes` 截断时返回 `truncated` / `remainingBytes`，头部与尾部都提示用返回的 `offset` 继续读——agent 不会把前缀误当成全文
 - **结果渲染**：execute-command 成功结果默认为分节文本（真实换行：stdout → `[stderr]` → `[exit code] N` → 落盘提示），人和模型都可直接读；按连接配置 `resultFormat: "json"` 切换为结构化 CommandResult JSON；错误路径始终为 JSON（`code`/`message`/`retriable`/`partial`/`replaySafe`/`executionState`/`guidance`）；`session action=read`/`list` 与 `list-servers` 也按该开关二选一（默认只发文本，不再同一份数据发两遍），`$global.resultFormat` 可一次配全部连接

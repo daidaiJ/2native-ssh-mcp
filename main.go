@@ -95,7 +95,7 @@ func runForeground(args []string) {
 
 	// The $global resultFormat default answers calls that name no
 	// connection (list-servers); every connection carries it too.
-	m, err := manager.New(opts.Configs, opts.CommandLogDir, manager.WithGlobalResultFormat(opts.ResultFormat))
+	m, err := manager.New(opts.Configs, opts.CommandLogDir, manager.WithGlobalResultFormat(opts.ResultFormat), manager.WithStateDir(opts.StateDir))
 	if err != nil {
 		logger.Error("%v", err)
 		os.Exit(1)
@@ -107,6 +107,9 @@ func runForeground(args []string) {
 	s := newMCPServer(m)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if opts.HotReload && opts.ConfigFile != "" {
+		startConfigHotReload(ctx, m, args, opts.ConfigFile)
+	}
 
 	if opts.Transport == "http" {
 		runHTTPServer(ctx, s, m, opts.HTTPAddr, opts.HTTPToken, nil)
@@ -154,7 +157,7 @@ func runStart(args []string) {
 
 	// The $global resultFormat default answers calls that name no
 	// connection (list-servers); every connection carries it too.
-	m, err := manager.New(opts.Configs, opts.CommandLogDir, manager.WithGlobalResultFormat(opts.ResultFormat))
+	m, err := manager.New(opts.Configs, opts.CommandLogDir, manager.WithGlobalResultFormat(opts.ResultFormat), manager.WithStateDir(opts.StateDir))
 	if err != nil {
 		logger.Error("%v", err)
 		os.Exit(1)
@@ -172,6 +175,9 @@ func runStart(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if opts.HotReload && opts.ConfigFile != "" {
+		startConfigHotReload(ctx, m, args, opts.ConfigFile)
+	}
 
 	logger.Info("Starting SSH MCP server (HTTP daemon) on %s", opts.HTTPAddr)
 	// Stop the HTTP server when the refcount reaches zero or a signal arrives.
@@ -186,6 +192,32 @@ func runStart(args []string) {
 
 	runHTTPServer(ctx, s, m, opts.HTTPAddr, opts.HTTPToken, admin)
 	_ = daemon.RemovePID()
+}
+
+// startConfigHotReload watches the --config-file and republishes the parsed
+// connection table through Manager.ReloadConfigs. Re-parsing the original
+// arguments keeps every CLI-level override and the $global merge rules
+// identical to startup. An invalid edit is logged and leaves the running
+// configuration untouched; the next file change retries.
+func startConfigHotReload(ctx context.Context, m *manager.Manager, args []string, configFile string) {
+	digest, err := config.FileDigest(configFile)
+	if err != nil {
+		logger.Warn("Hot reload disabled: cannot read %s: %v", configFile, err)
+		return
+	}
+	go config.WatchFile(ctx, configFile, config.DefaultWatchInterval, digest, func() {
+		next, err := config.ParseArgs(args)
+		if err != nil {
+			logger.Error("Config reload rejected for %s: %v", configFile, err)
+			return
+		}
+		summary, err := m.ReloadConfigs(next.Configs, next.ResultFormat)
+		if err != nil {
+			logger.Error("Config reload rejected for %s: %v", configFile, err)
+			return
+		}
+		logger.Info("Config reloaded from %s: %s", configFile, summary.String())
+	})
 }
 
 // preConnect establishes every configured connection up front. The point of

@@ -22,6 +22,7 @@ func registerSession(s *server.MCPServer, m *manager.Manager) {
 		mcp.WithNumber("maxBytes", mcp.Description("For action=read: max bytes (default 65536); a capped read returns truncated=true and remainingBytes")),
 		mcp.WithNumber("offset", mcp.Description("For action=read: byte offset (default: continue from last read)")),
 		mcp.WithNumber("waitMs", mcp.Description("For action=read: block up to this many milliseconds when there is nothing new (default 0 = return immediately; capped at 30000)")),
+		mcp.WithString("idempotencyKey", mcp.Description("For action=open with background=true: optional 1-128 byte key; retrying with the same key and command returns the existing job (reused=true) instead of launching a duplicate, and survives a server restart")),
 		mutatingAnnotation("Manage SSH session", false),
 	)
 	s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -181,4 +182,5 @@ func sessionListResult(m *manager.Manager, args map[string]any) *mcp.CallToolRes
 		raw, _ := marshalCompactJSON(sessions)
 		return mcp.NewToolResultText(raw)
 	}
-	return mcp.NewToolResultText(formatSessionList(sessions))}
+	return mcp.NewToolResultText(formatSessionList(sessions))
+}

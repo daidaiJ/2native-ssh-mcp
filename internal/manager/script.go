@@ -137,7 +137,7 @@ func (m *Manager) StageScript(ctx context.Context, connectionName, remotePath st
 	if err != nil {
 		return err
 	}
-	cfg := m.configs[key]
+	cfg := m.configSnapshot(key)
 	sftpClient, sshClient, err := m.acquireSftp(ctx, client, key, cfg, false)
 	if err != nil {
 		return err

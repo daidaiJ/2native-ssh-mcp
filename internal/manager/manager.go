@@ -46,6 +46,12 @@ const (
 	CodeSFTPError               = "SFTP_ERROR"
 	CodeUnsupportedInShellMode  = "UNSUPPORTED_IN_SHELL_MODE"
 	CodeCancelled               = "OPERATION_CANCELLED"
+	CodeIdempotencyConflict     = "IDEMPOTENCY_CONFLICT"
+	CodeJobPurged               = "JOB_PURGED"
+	CodeFileConflict            = "FILE_CONFLICT"
+	CodeRemoteStateUnknown      = "REMOTE_STATE_UNKNOWN"
+	CodeFileTooLarge            = "FILE_TOO_LARGE"
+	CodeFileNotUTF8             = "FILE_NOT_UTF8"
 	CodeUnknownError            = "UNKNOWN_ERROR"
 )
 
@@ -54,12 +60,29 @@ type ToolError struct {
 	Code      string
 	Message   string
 	Retriable bool
+	// Details carries structured fields merged into the serialized error
+	// payload (for example submissionState/admission/nextAction for a
+	// background start whose remote outcome is unknown).
+	Details map[string]any
 }
 
 func (e *ToolError) Error() string { return e.Message }
 
 func newToolError(code, message string, retriable bool) *ToolError {
 	return &ToolError{Code: code, Message: message, Retriable: retriable}
+}
+
+// withDetails attaches structured fields to an error and returns it. When
+// err is not a ToolError it is wrapped in one.
+func withDetails(err error, details map[string]any) error {
+	te := AsToolError(err)
+	if te.Details == nil {
+		te.Details = map[string]any{}
+	}
+	for k, v := range details {
+		te.Details[k] = v
+	}
+	return te
 }
 
 // NewToolError creates a structured ToolError, for callers outside the
@@ -149,9 +172,29 @@ type Manager struct {
 	// suffix for the concurrent-writes client) with an idle TTL.
 	sftpPool    map[string]*sftpPoolEntry
 	defaultName string
+	// reloadMu serializes configuration reloads so two watcher callbacks
+	// cannot interleave their validation and swap.
+	reloadMu sync.Mutex
+	// defaultLogDir is the process-level command log directory applied to
+	// connections that do not override it; kept so hot-reloaded configs
+	// create their logs the same way startup did.
+	defaultLogDir string
 	// globalResultFormat is the $global resultFormat default, used by calls
 	// that name no connection at all (list-servers).
 	globalResultFormat string
+	// stateDir persists background-job idempotency/recovery records.
+	stateDir string
+	// stateMu guards bgJobs and disk persistence of the job registry.
+	stateMu sync.Mutex
+	bgJobs  map[string]*bgJobRecord
+	// bgStartMu serializes keyed background starts so two concurrent calls
+	// with the same idempotency key cannot both launch a job.
+	bgStartMu sync.Mutex
+	// fileMu serializes file-edit commits/rollbacks against changes.json and
+	// guards fileEdits/fileMemBackups.
+	fileMu         sync.Mutex
+	fileEdits      map[string]*fileEditRecord
+	fileMemBackups map[string][]byte
 }
 
 // Option configures a Manager at construction.
@@ -163,94 +206,70 @@ func WithGlobalResultFormat(format string) Option {
 	return func(m *Manager) { m.globalResultFormat = format }
 }
 
+// WithStateDir sets the local directory for the persistent background-job
+// registry and file-edit backups. An empty directory keeps idempotency
+// state in memory only.
+func WithStateDir(dir string) Option {
+	return func(m *Manager) { m.stateDir = dir }
+}
+
 // New creates a Manager for the given configurations. defaultLogDir is the
 // directory for per-connection command log files (overridable per
 // connection); it may be empty to disable logging.
 func New(configs map[string]*config.SSHConfig, defaultLogDir string, opts ...Option) (*Manager, error) {
 	m := &Manager{
-		configs:      configs,
-		clients:      map[string]*ssh.Client{},
-		connected:    map[string]bool{},
-		statuses:     map[string]*ServerStatus{},
-		pending:      map[string]*connectState{},
-		whitelist:    map[string][]*regexp.Regexp{},
-		blacklist:    map[string][]*regexp.Regexp{},
-		capabilities: map[string]*RemoteCapabilities{},
-		shells:       map[string]*shellSession{},
-		commandLogs:  map[string]*CommandLog{},
-		idleTimers:   map[string]*time.Timer{},
-		aliases:      map[string]string{},
-		sessions:     map[string]*namedSession{},
-		inFlight:     map[string]int{},
-		unhealthy:    map[string]bool{},
-		sftpPool:     map[string]*sftpPoolEntry{},
+		configs:        configs,
+		clients:        map[string]*ssh.Client{},
+		connected:      map[string]bool{},
+		statuses:       map[string]*ServerStatus{},
+		pending:        map[string]*connectState{},
+		whitelist:      map[string][]*regexp.Regexp{},
+		blacklist:      map[string][]*regexp.Regexp{},
+		capabilities:   map[string]*RemoteCapabilities{},
+		shells:         map[string]*shellSession{},
+		commandLogs:    map[string]*CommandLog{},
+		idleTimers:     map[string]*time.Timer{},
+		aliases:        map[string]string{},
+		sessions:       map[string]*namedSession{},
+		inFlight:       map[string]int{},
+		unhealthy:      map[string]bool{},
+		sftpPool:       map[string]*sftpPoolEntry{},
+		bgJobs:         map[string]*bgJobRecord{},
+		fileEdits:      map[string]*fileEditRecord{},
+		fileMemBackups: map[string][]byte{},
 	}
 
-	names := make([]string, 0, len(configs))
-	if err := config.ValidateVias(configs); err != nil {
+	m.defaultLogDir = defaultLogDir
+	tables, err := compileConfigTables(configs)
+	if err != nil {
 		return nil, err
 	}
+	m.whitelist = tables.whitelist
+	m.blacklist = tables.blacklist
+	m.aliases = tables.aliases
+	m.defaultName = tables.defaultName
 	for name, cfg := range configs {
-		names = append(names, name)
-		whitelist, err := compilePatterns(cfg.CommandWhitelist, name, "whitelist")
+		log, err := newCommandLogFor(name, cfg, defaultLogDir)
 		if err != nil {
 			return nil, err
 		}
-		blacklist, err := compilePatterns(cfg.CommandBlacklist, name, "blacklist")
-		if err != nil {
-			return nil, err
-		}
-		m.whitelist[name] = whitelist
-		m.blacklist[name] = blacklist
-		if cfg.CommandLogSize != nil && *cfg.CommandLogSize > 0 {
-			logDir := cfg.CommandLogDir
-			if logDir == "" {
-				logDir = defaultLogDir
-			}
-			if logDir != "" {
-				flushMs := config.DefaultCommandLogFlushMs
-				if cfg.CommandLogFlushMs != nil {
-					flushMs = *cfg.CommandLogFlushMs
-				}
-				log, err := NewCommandLog(logDir, name, *cfg.CommandLogSize, cfg.CommandLogOnlySuccess, flushMs)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create command log for '%s': %w", name, err)
-				}
-				m.commandLogs[name] = log
-			}
-		}
-	}
-	sort.Strings(names)
-	// Only an explicitly configured connection named "default" is the default.
-	// Silently falling back to the first connection makes agents run commands
-	// against the wrong host without noticing; an omitted connectionName must
-	// fail loudly instead (see getConfig).
-	if _, ok := configs["default"]; ok {
-		m.defaultName = "default"
-	}
-	for _, name := range names {
-		for _, alias := range configs[name].Aliases {
-			if alias == name {
-				continue
-			}
-			if _, exists := configs[alias]; exists {
-				return nil, fmt.Errorf("alias %q of connection %q conflicts with an existing connection name", alias, name)
-			}
-			if other, ok := m.aliases[alias]; ok {
-				return nil, fmt.Errorf("alias %q is used by both %q and %q", alias, other, name)
-			}
-			m.aliases[alias] = name
+		if log != nil {
+			m.commandLogs[name] = log
 		}
 	}
 	for _, opt := range opts {
 		opt(m)
 	}
+	m.loadJobRegistry()
+	m.loadFileEdits()
 	return m, nil
 }
 
 // GlobalResultFormat reports the $global resultFormat default, used by calls
 // that name no connection at all (list-servers).
 func (m *Manager) GlobalResultFormat() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.globalResultFormat
 }
 
@@ -267,6 +286,12 @@ func compilePatterns(patterns []string, name, kind string) ([]*regexp.Regexp, er
 }
 
 func (m *Manager) resolveName(name string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resolveNameLocked(name)
+}
+
+func (m *Manager) resolveNameLocked(name string) string {
 	if name == "" {
 		return m.defaultName
 	}
@@ -279,14 +304,29 @@ func (m *Manager) resolveName(name string) string {
 	return name
 }
 
+// configSnapshot returns the current config for key (canonical or alias).
+// Config values are immutable after publication: a reload replaces the map
+// entries, never mutates a pointed-to SSHConfig in place.
+func (m *Manager) configSnapshot(name string) *config.SSHConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configs[m.resolveNameLocked(name)]
+}
+
 func (m *Manager) getConfig(name string) (*config.SSHConfig, error) {
-	key := m.resolveName(name)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.getConfigLocked(name)
+}
+
+func (m *Manager) getConfigLocked(name string) (*config.SSHConfig, error) {
+	key := m.resolveNameLocked(name)
 	cfg, ok := m.configs[key]
 	if !ok {
 		if key == "" {
 			return nil, newToolError(CodeCommandValidationFailed,
 				fmt.Sprintf("connectionName is required: no connection named 'default' is configured; available connections: %s",
-					strings.Join(m.sortedConfigNames(), ", ")), false)
+					strings.Join(m.sortedConfigNamesLocked(), ", ")), false)
 		}
 		return nil, fmt.Errorf("SSH configuration for '%s' not set", key)
 	}
@@ -294,7 +334,16 @@ func (m *Manager) getConfig(name string) (*config.SSHConfig, error) {
 }
 
 func (m *Manager) sortedConfigNames() []string {
-	names := m.ConfigNames()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sortedConfigNamesLocked()
+}
+
+func (m *Manager) sortedConfigNamesLocked() []string {
+	names := make([]string, 0, len(m.configs))
+	for name := range m.configs {
+		names = append(names, name)
+	}
 	sort.Strings(names)
 	return names
 }
@@ -333,12 +382,14 @@ func (m *Manager) ResolveConnection(sessionName, connectionName string) (string,
 	if sessionName != "" {
 		m.mu.Lock()
 		ns, ok := m.sessions[sessionName]
+		if ok {
+			key = ns.connectionKey
+		}
 		m.mu.Unlock()
 		if !ok {
 			return "", newToolError(CodeCommandValidationFailed,
 				fmt.Sprintf("session %q not found; call session action=open first", sessionName), false)
 		}
-		key = ns.connectionKey
 	}
 	if _, err := m.getConfig(key); err != nil {
 		return "", err
@@ -348,6 +399,8 @@ func (m *Manager) ResolveConnection(sessionName, connectionName string) (string,
 
 // ConfigNames returns all configured connection names.
 func (m *Manager) ConfigNames() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	names := make([]string, 0, len(m.configs))
 	for name := range m.configs {
 		names = append(names, name)
@@ -531,7 +584,13 @@ func (m *Manager) hasActiveWork(key string) bool {
 
 // Disconnect closes the connection immediately.
 func (m *Manager) Disconnect(name string) {
-	key := m.resolveName(name)
+	m.disconnectKey(m.resolveName(name))
+}
+
+// disconnectKey closes the connection for a canonical connection key. It is
+// separate from Disconnect so hot reload can tear down a removed connection
+// whose old name now happens to be an alias of another connection.
+func (m *Manager) disconnectKey(key string) {
 	m.mu.Lock()
 	client := m.clients[key]
 	delete(m.clients, key)
@@ -576,15 +635,19 @@ func (m *Manager) Disconnect(name string) {
 // DisconnectAll closes every connection and flushes the audit logs so a
 // graceful shutdown never leaves records in the write buffer.
 func (m *Manager) DisconnectAll() {
-	for name := range m.configs {
-		m.Disconnect(name)
-	}
 	m.mu.Lock()
+	names := make([]string, 0, len(m.configs))
+	for name := range m.configs {
+		names = append(names, name)
+	}
 	logs := make([]*CommandLog, 0, len(m.commandLogs))
 	for _, l := range m.commandLogs {
 		logs = append(logs, l)
 	}
 	m.mu.Unlock()
+	for _, name := range names {
+		m.disconnectKey(name)
+	}
 	for _, l := range logs {
 		l.Close()
 	}
@@ -748,6 +811,32 @@ func (m *Manager) RecordFileTransfer(connectionName, action, remotePath string, 
 		ExitCode:  exitCode,
 		Success:   success,
 		ErrorCode: errorCode,
+	}, false)
+}
+
+// RecordFileEdit records one file-edit read/patch/rollback call. Content is
+// never included; hashes, mode, path and changeId let a reviewer correlate
+// the audit record with the local backup.
+func (m *Manager) RecordFileEdit(connectionName, action, remotePath, changeID, beforeHash, afterHash, mode, approval string, exitCode int, success bool, errorCode string) {
+	key := m.resolveName(connectionName)
+	if key == "" {
+		return
+	}
+	if approval == "" {
+		approval = ApprovalNone
+	}
+	m.recordAudit(key, AuditRecord{
+		Tool:         "file-edit",
+		Command:      action + " " + remotePath,
+		Approval:     approval,
+		ExitCode:     exitCode,
+		Success:      success,
+		ErrorCode:    errorCode,
+		RemotePath:   remotePath,
+		ChangeID:     changeID,
+		BeforeSha256: beforeHash,
+		AfterSha256:  afterHash,
+		Mode:         mode,
 	}, false)
 }
 

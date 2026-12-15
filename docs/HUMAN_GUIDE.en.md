@@ -226,6 +226,10 @@ Notes:
 - If source file grows during transfer → automatically appends the tail
 - If local path is not within allowed range (determined by `localPathMode`) → `LOCAL_PATH_NOT_ALLOWED` with message "not within the allowed local paths for this connection"; path traversal attempts containing `..` are rejected with "Path traversal rejected" 
 
+### file-edit
+
+Read/patch/rollback a small UTF-8 text file (max 256 KiB) over SFTP (exec mode only). Params: `action` (`read`/`patch`/`rollback`), `remotePath`, `connectionName`, `ifSha256` + `patch` for patch, `changeId` for rollback, optional patch `idempotencyKey`. Symlinks are rejected. `read` returns raw sha256/mode/size/text; `redactSecrets: true` redacts text and rejects `patch`. `patch` uses an exact single-file unified diff, atomic posix-rename with hash/mode rechecks (`FILE_CONFLICT` / `REMOTE_STATE_UNKNOWN`), and saves a local 0600 backup (state dir, 7-day TTL; may contain plaintext secrets). `rollback` restores only when the remote still matches the patch's after-hash+mode. `ask-destructive` gates patch/rollback with an elicitation showing path + diff/changeId.
+
 ### list-servers
 
 Lists all connections and active sessions: server metadata, connection status, system summary, the last 3 recorded commands per connection, + current session list.
@@ -303,6 +307,10 @@ Server options:
   --http-token <token>             Bearer token for /mcp (required for non-loopback listening; also available via SSH_MCP_HTTP_TOKEN or $global.httpToken)
   --version, -v / --help
 ```
+
+## Config hot reload
+
+With `--config-file`, changes are watched by default (~1s polling; `--hot-reload=false` disables) and applied without a restart: added connections work immediately; removed connections are disconnected; transport-setting changes disconnect and reconnect on next use; policy/output edits apply live; invalid edits keep the old config. HTTP listen address/token and `--state-dir` require a restart.
 
 ## Configuration Reference
 
