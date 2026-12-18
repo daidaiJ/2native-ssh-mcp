@@ -26,12 +26,19 @@ const (
 	// zeroHash anchors the first record of the very first file.
 	zeroHash = "0000000000000000000000000000000000000000000000000000000000000000"
 	// Approval outcomes recorded in the approval field.
-	ApprovalNone     = "none"
-	ApprovalAuto     = "auto"
-	ApprovalAccepted = "accepted"
-	ApprovalDeclined = "declined"
-	ApprovalFailOpen = "fail-open"
-	ApprovalTimeout  = "timeout"
+	ApprovalNone            = "none"
+	ApprovalAuto            = "auto"
+	ApprovalAccepted        = "accepted"
+	ApprovalAcceptedSimilar = "accepted-similar"
+	ApprovalDeclined        = "declined"
+	ApprovalFailOpen        = "fail-open"
+	ApprovalTimeout         = "timeout"
+)
+
+// Decider values recorded in the decider field.
+const (
+	DeciderPolicy = "policy"
+	DeciderUser   = "user"
 )
 
 // Rotation limits: whichever is hit first rotates the file. Vars so tests
@@ -73,45 +80,16 @@ type AuditRecord struct {
 	BeforeSha256 string `json:"beforeSha256,omitempty"`
 	AfterSha256  string `json:"afterSha256,omitempty"`
 	Mode         string `json:"mode,omitempty"`
-}
-
-// canonicalJSON renders the record with a fixed field set, sorted keys and
-// no HTML escaping, excluding the hash field. Map keys are sorted by
-// encoding/json and the int fields are small, so the encoding is stable
-// across runs and platforms — pinned by commandlog_hash_test.go.
-func (r AuditRecord) canonicalJSON() ([]byte, error) {
-	m := map[string]any{
-		"v":          r.V,
-		"type":       r.Type,
-		"ts":         r.TS,
-		"connection": r.Connection,
-		"tool":       r.Tool,
-		"command":    r.Command,
-		"session":    r.Session,
-		"approval":   r.Approval,
-		"exitCode":   r.ExitCode,
-		"success":    r.Success,
-		"errorCode":  r.ErrorCode,
-		"prevHash":   r.PrevHash,
-	}
-	for k, v := range map[string]string{
-		"remotePath":   r.RemotePath,
-		"changeId":     r.ChangeID,
-		"beforeSha256": r.BeforeSha256,
-		"afterSha256":  r.AfterSha256,
-		"mode":         r.Mode,
-	} {
-		if v != "" {
-			m[k] = v
-		}
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(m); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	// Risk and approval metadata (optional; older chains omit zero values).
+	Risk        string `json:"risk,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Decider     string `json:"decider,omitempty"`
+	DurationMs  int64  `json:"durationMs,omitempty"`
+	OutputBytes int64  `json:"outputBytes,omitempty"`
+	// File-edit diff statistics (never the diff body itself).
+	DiffSha256  string `json:"diffSha256,omitempty"`
+	DiffAdded   int    `json:"diffAdded,omitempty"`
+	DiffRemoved int    `json:"diffRemoved,omitempty"`
 }
 
 // seal computes and fills the record's hash from its current fields.
@@ -121,7 +99,9 @@ func (r *AuditRecord) seal() error {
 		return err
 	}
 	sum := sha256.Sum256(c)
-	r.Hash = hex.EncodeToString(sum[:])
+	var hexBuf [sha256.Size * 2]byte
+	hex.Encode(hexBuf[:], sum[:])
+	r.Hash = string(hexBuf[:])
 	return nil
 }
 
@@ -173,9 +153,12 @@ type CommandLog struct {
 // implementation is renamed to <name>.log.legacy once (with a stderr notice)
 // instead of being spliced into the new chain.
 func NewCommandLog(dir, name string, size int, onlySuccess bool, flushMs int) (*CommandLog, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	// Tighten a pre-existing directory when possible; failures (for example
+	// on a filesystem that rejects chmod) do not block logging.
+	_ = os.Chmod(dir, 0o700)
 	if flushMs < 0 {
 		flushMs = 0
 	}

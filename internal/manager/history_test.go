@@ -152,7 +152,7 @@ func TestEnrichHistoryOutput(t *testing.T) {
 	defer m2.commandLogs["srv"].Close()
 	m2.commandLogs["srv"].items = []CommandLogEntry{{Command: "echo one"}}
 	res = CommandResult{Status: StatusOK, Stdout: "  1  whoami\n"}
-	res, _ = m2.finalizeCommand("srv", offCfg, "history", res, nil, "")
+	res, _ = m2.finalizeCommand("srv", offCfg, "history", res, nil, commandAudit{})
 	if res.HistorySupplemented != 0 || res.Stdout != "  1  whoami\n" {
 		t.Fatalf("historyFromLog must default to off: %+v", res)
 	}

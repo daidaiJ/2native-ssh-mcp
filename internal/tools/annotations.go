@@ -6,8 +6,8 @@ func boolPtr(v bool) *bool { return &v }
 
 func readOnlyAnnotation(title string) mcp.ToolOption {
 	return mcp.WithToolAnnotation(mcp.ToolAnnotation{
-		Title:        title,
-		ReadOnlyHint: boolPtr(true),
+		Title:         title,
+		ReadOnlyHint:  boolPtr(true),
 		OpenWorldHint: boolPtr(true),
 	})
 }

@@ -41,11 +41,12 @@ AI 助手只看到五个 MCP 工具；本机进程负责 SSH，凭据不会进�
 
 - **五个工具**：`list-servers` / `execute-command` / `session` / `file-transfer` / `file-edit`；后台长任务是 `execute-command` 的 `background: true` 特殊模式
 - **配置热加载**：使用 `--config-file` 时默认监听文件内容变化（约 1 秒轮询），连接增删改自动生效，无需重启；`--hot-reload=false` 关闭
-- **远程执行**：懒连接 + keepalive、超时按远端 PID 杀进程组、默认不分配 PTY、后台任务断连存活可重附着
+- **远程执行**：懒连接 + keepalive、超时按远端 PID 杀进程组、默认不分配 PTY、后台任务断连存活可重附着；内部包装经 `sh -s` 下发，登录 Shell（fish/csh 等）不再影响命令，退出码 0 但未收到启动标记时报 `COMMAND_START_UNCONFIRMED`（命令统一按 POSIX `sh` 解释，bash 语法请显式用 `bash -c '...'`）
 - **输出处理**：ANSI 剥离、大输出落盘到本地（`.ssh-mcp-out/`），Agent 用 Read/Grep 查全文，不远程重跑
-- **文件传输**：原子落盘、去重、断点续传、目录递归、sha256 校验、进度通知
-- **破坏性命令审批（可选）**：`approvalMode: "ask-destructive"` 经 MCP elicitation 弹窗确认，内置分类器 + 用户扩展/豁免，灰色地带用户自定；客户端不支持时 fail-open
-- **防篡改审计日志**：每条命令追加进 SHA-256 哈希链（JSONL），事后篡改可定位到行（`audit-verify`）；落盘策略批量/写穿可调 → [审计日志](docs/HUMAN_GUIDE.md#审计日志防篡改命令记录哈希链)
+- **文件传输**：原子落盘、去重、断点续传、目录递归、sha256 校验、进度通知；SFTP 独立操作通道池（空闲复用、拒绝回退共享客户端、`fallbackShared` 标注）、目录传输 100000 文件规模上限；keepalive 把任意入站流量算存活，慢链路/大传输不再误断
+- **破坏性命令审批（可选）**：`approvalMode: "ask-destructive"` 经 MCP elicitation 弹窗确认；Shell AST + 子命令语义分级（解析失败才回退旧正则），文件编辑弹窗展示 3 行上下文 unified diff，可选 `once/similar/deny`（同类授权限会话、连接、配置代际与作用域），`approvalPatterns`/`approvalExemptPatterns` 由用户覆盖优先级；客户端不支持时 fail-open
+- **防篡改审计日志**：每条命令追加进 SHA-256 哈希链（JSONL），记录风险等级/类别/决定人/耗时/输出字节与文件 diff 统计（不记正文），事后篡改可定位到行（`audit-verify`）；落盘策略批量/写穿可调 → [审计日志](docs/HUMAN_GUIDE.md#审计日志防篡改命令记录哈希链)
+- **SSH 配置导入与辅助 CLI**：`import-ssh-config` 解析 `~/.ssh/config`（引号/`Key=Value`/Match/Include/多 IdentityFile/多跳 ProxyJump）预览或写回；`install-skill` 把内嵌 Skill 安装到已有客户端目录；`hostkey forget` 清理 `known_hosts` 行，主机密钥错误带新旧 SHA-256 指纹与行号；堡垒机拒绝输出附操作指引
 - **跳板机隧道**：`via`（OpenSSH ProxyJump）经跳板 `direct-tcpip` 连内网，各跳独立认证、不转发 agent，exec/shell/SFTP 行为与直连一致 → [跳板机](docs/HUMAN_GUIDE.md#跳板机viaopenssh-proxyjump)
 - **安全**：命令白/黑名单、路径白名单、凭据隔离、配置权限检查
 - **双传输**：stdio / streamable HTTP daemon（引用计数、健康检查、Windows 一键自启）

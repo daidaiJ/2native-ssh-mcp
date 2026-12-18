@@ -35,16 +35,17 @@ func registerSession(s *server.MCPServer, m *manager.Manager) {
 			if cmdString, _ := args["cmdString"].(string); cmdString != "" {
 				sessionName, _ := args["sessionName"].(string)
 				connectionName, _ := args["connectionName"].(string)
-				proceed, note, outcome, decline := wrapWithGate(ctx, s, m, sessionName, connectionName, cmdString)
-				if !proceed {
-					m.RecordRejectedCommand(sessionName, connectionName, cmdString, outcome)
-					return decline, nil
+				gate := wrapWithGate(ctx, s, m, sessionName, connectionName, cmdString)
+				if !gate.Proceed {
+					m.RecordRejectedCommand(sessionName, connectionName, cmdString, gate.Outcome,
+						string(gate.Assessment.Risk), gate.Assessment.Category, gate.Decider)
+					return gate.Decline, nil
 				}
-				res, err := handleSessionTool(ctx, m, args, outcome)
-				return appendNote(res, note), err
+				res, err := handleSessionTool(ctx, m, args, gate)
+				return appendNote(res, gate.Note), err
 			}
 		}
-		return handleSessionTool(ctx, m, args, "")
+		return handleSessionTool(ctx, m, args, gateResult{Outcome: manager.ApprovalNone, Decider: manager.DeciderPolicy})
 	})
 }
 
@@ -53,13 +54,13 @@ func registerSession(s *server.MCPServer, m *manager.Manager) {
 // missing-argument error. approval is the destructive-command gate outcome
 // carried into the audit record of a background start ("" when the gate did
 // not run).
-func handleSessionTool(ctx context.Context, m *manager.Manager, args map[string]any, approval string) (*mcp.CallToolResult, error) {
+func handleSessionTool(ctx context.Context, m *manager.Manager, args map[string]any, gate gateResult) (*mcp.CallToolResult, error) {
 	action, _ := args["action"].(string)
 	sessionName, _ := args["sessionName"].(string)
 
 	switch action {
 	case "open":
-		return sessionOpenResult(ctx, m, args, sessionName, approval)
+		return sessionOpenResult(ctx, m, args, sessionName, gate)
 	case "read":
 		return sessionReadResult(ctx, m, args, sessionName)
 	case "close":
@@ -87,7 +88,7 @@ func missingSessionName(action string) error {
 
 // sessionOpenResult opens (or reuses) a named session, starting a background
 // job when the call asked for one.
-func sessionOpenResult(ctx context.Context, m *manager.Manager, args map[string]any, sessionName, approval string) (*mcp.CallToolResult, error) {
+func sessionOpenResult(ctx context.Context, m *manager.Manager, args map[string]any, sessionName string, gate gateResult) (*mcp.CallToolResult, error) {
 	if sessionName == "" {
 		return errorResult(missingSessionName("open")), nil
 	}
@@ -95,11 +96,20 @@ func sessionOpenResult(ctx context.Context, m *manager.Manager, args map[string]
 	background, _ := args["background"].(bool)
 	cmdString, _ := args["cmdString"].(string)
 	directory, _ := args["directory"].(string)
+	if gate.Outcome == "" {
+		gate.Outcome = manager.ApprovalNone
+	}
+	if gate.Decider == "" {
+		gate.Decider = manager.DeciderPolicy
+	}
 	info, err := m.OpenSessionWithOptions(ctx, sessionName, connectionName, manager.SessionOpenOptions{
 		Background: background,
 		CmdString:  cmdString,
 		Directory:  directory,
-		Approval:   approval,
+		Approval:   gate.Outcome,
+		Risk:       string(gate.Assessment.Risk),
+		Category:   gate.Assessment.Category,
+		Decider:    gate.Decider,
 	})
 	if err != nil {
 		return errorResult(err), nil

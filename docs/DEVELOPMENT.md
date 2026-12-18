@@ -7,29 +7,35 @@
 ```
 2native-ssh-mcp/
 ├── main.go                        # 入口：子命令分发（start/stop/status/install…）+ stdio/HTTP 双 transport
+├── main_import.go / main_skills.go / main_hostkey.go  # 辅助 CLI：import-ssh-config / install-skill / hostkey forget
 ├── internal/
-│   ├── config/                    # SSH 配置类型、默认值、CLI 参数解析、${ENV_VAR} 引用
-│   ├── approval/                  # 破坏性命令分类器（内置规则 + 用户扩展/豁免）
-│   ├── sshconfig/                 # ~/.ssh/config 解析（Include、通配符、first-match-wins）
+│   ├── config/                    # SSH 配置类型、默认值、CLI 参数解析、${ENV_VAR} 引用、热重载配置监听
+│   ├── approval/                  # 审批分类：Shell AST（ast.go/classify.go/paths.go/rules.go/services.go）+ 解析失败兜底正则
+│   ├── hostkey/                   # 主机密钥指纹与 known_hosts 显式清理（hostkey forget）
+│   ├── importer/                  # ~/.ssh/config 导入器（Host 过滤、冲突策略、via 链、原子写）
+│   ├── sshconfig/                 # ~/.ssh/config 解析（引号/Key=Value/Match/Include 深度/token/多跳 ProxyJump/Unsupported）
 │   ├── logger/                    # stderr 日志（不污染 stdio 协议）
 │   ├── manager/                   # 连接管理核心
 │   │   ├── manager.go             #   懒连接、空闲保活、路径校验、命令日志
-│   │   ├── dial.go                #   认证（密码/私钥/agent/Pageant/2FA）、代理（SOCKS5/HTTP/HTTPS）、via 跳板隧道
-│   │   ├── hostkey.go             #   主机密钥校验（accept-new/strict/none，known_hosts）
-│   │   ├── exec.go                #   exec 模式命令执行（超时/输出上限/退出码）
+│   │   ├── dial.go                #   认证（密码/私钥/agent/Pageant/2FA）、代理、via 跳板隧道、可取消在飞 dial
+│   │   ├── hostkey.go             #   主机密钥校验（accept-new/strict/none，known_hosts，错误带指纹/行号）
+│   │   ├── exec.go / startmarker.go #  exec 模式命令执行（sh -s 包装、PID/PGID 启动标记、超时/输出上限/退出码）
 │   │   ├── shell.go               #   shell 模式（marker 协议、ANSI 清理、串行队列）
-│   │   ├── background.go          #   后台任务（detached exec、日志轮询、停止）
+│   │   ├── background.go / background_start.go # 后台任务（detached exec、日志轮询、有界日志、停止）
 │   │   ├── session.go             #   命名会话（CWD 保持、断连重附着、空闲 TTL）
-│   │   ├── heartbeat.go           #   应用层心跳（keepalive 语义、in-flight 保护）
+│   │   ├── heartbeat.go / traffic.go # 应用层心跳（keepalive 语义、流量判活、in-flight 保护）
 │   │   ├── kbdint.go              #   键盘交互认证（2FA 挑战经 MCP elicitation 弹窗、env 兜底）
-│   │   ├── result.go              #   结构化结果（退出码、状态、ANSI 剥离）
+│   │   ├── result.go / bastion.go # 结构化结果（退出码、状态、ANSI 剥离）与堡垒机拒绝指引
 │   │   ├── compress.go            #   大输出头尾压缩
 │   │   ├── redact.go              #   输出脱敏
-│   │   ├── sftp.go                #   文件传输（并发拷贝、进度、去重、断点续传）
+│   │   ├── sftp.go / sftp_op_pool.go / sftp_fallback.go / sftp_directory_limits.go # 文件传输（并发拷贝、通道池/回退、目录上限、进度、去重、续传）
 │   │   ├── status.go              #   远程系统状态采集（hostname/OS/内存/磁盘等）
-│   │   └── commandlog.go          #   审计日志（追加 JSONL、SHA-256 哈希链、批量落盘、滚动）
+│   │   ├── commandlog.go / audit_canonical.go # 审计日志（追加 JSONL、SHA-256 哈希链、手写 canonical JSON、批量落盘、滚动）
+│   │   └── reload.go              #   配置热重载（连接代际校验、取消在飞 dial、删除连接清理）
 │   ├── daemon/                    # HTTP daemon：PID 文件、refcount+guest 租约、admin 端点、Windows 自启动
-│   └── tools/                     # MCP 工具：list-servers / execute-command / session / file-transfer
+│   └── tools/                     # MCP 工具：list-servers / execute-command / session / file-transfer / file-edit
+│                                  # 另含 approval_gate.go、similar_grants.go、file_diff.go（审批弹窗、同类授权、diff 预览）
+├── skills/embed.go + install.go   # 两个 Skill 用 go:embed 内嵌 + install-skill 安装/刷新（symbolic link/归属/冲突/原子写）
 ├── SECURITY.md                    # 威胁模型、审计落盘策略与分级加固建议（英文版 SECURITY.en.md）
 ├── docs/                          # 指南与专项文档（中文默认，.en.md 为英文版）
 ├── skills/                        # Agent Skill（安装配置 / 远程执行策略）
@@ -114,6 +120,24 @@ go test -tags integration ./internal/manager/ -bench BenchmarkTransfer -benchmem
 | SFTP 上传 16 MiB（32KB 分块） | ~52 MB/s |
 | SFTP 下载 16 MiB（32KB 分块） | ~95 MB/s |
 
+**pprof 优化前后**（2026-12-18，同上环境，`go test ./internal/manager/ -bench 'BenchmarkOutput|BenchmarkCommandLog|BenchmarkAuditCanonicalHash' -benchmem`，单轮采样）：
+
+| 基准 | 优化前 | 优化后 | 说明 |
+|---|---|---|---|
+| `BenchmarkAuditCanonicalHash` | 8085 ns，2450 B / 48 allocs | 1049 ns，448 B / 2 allocs | 手写固定字段顺序 canonical JSON + 固定缓冲封哈希 |
+| `BenchmarkCommandLogAppendChain` | 13012 ns，4112 B / 52 allocs | 5423 ns，2126 B / 7 allocs | 复用缓冲，避免每条重编码/重分配 |
+| `BenchmarkCommandLogAppendBuffered` | 11151 ns，4486 B / 51 allocs | 4053 ns，2500 B / 6 allocs | 同上 |
+| `BenchmarkOutputCompress1MiB` | 624 µs，632 KB / 19 allocs | 420 µs，221 KB / 14 allocs | 原地复用压缩缓冲 |
+| `BenchmarkOutputStripANSIAnsi1MiB` | 1941 µs，1.88 MB / 24 allocs | 1133 µs，1.06 MB / 14 allocs | 跳过无匹配段 |
+| `BenchmarkOutputRedactPlain1MiB` | 2042 µs，9.7 KB / 22 allocs | 1172 µs，5.4 KB / 12 allocs | 字节表单次扫描与快速拒绝 |
+| `BenchmarkOutputRedactWithSecrets1MiB` | 4283 µs，1.08 MB / 45 allocs | 2386 µs，1.07 MB / 26 allocs | 同上 |
+| `BenchmarkOutputBuildCommandResultPlain1MiB` | 682 µs，632 KB / 19 allocs | 476 µs，221 KB / 14 allocs | `strings.Builder` 输出 |
+| `BenchmarkOutputBuildCommandResultANSI1MiB` | 2776 µs，2.56 MB / 47 allocs | 1637 µs，1.30 MB / 30 allocs | 同上 |
+| `BenchmarkOutputBuildCommandResultRedact1MiB` | 5273 µs，1.71 MB / 68 allocs | 3142 µs，1.29 MB / 45 allocs | 同上 |
+| `BenchmarkOutputRedactKVScanner1MiB` | 2394 µs，1.07 MB / 25 allocs | 1375 µs，1.06 MB / 16 allocs | KV 扫描器直接遍历字节 |
+
+canonical JSON 兼容性由 `audit_canonical_test.go` 的差分测试守护：同一记录同时经过新手写编码器与旧 `map+encoding/json` 参照编码，断言逐字节一致；在 Go 1.27（WSL Ubuntu-22.04）上该版本 `encoding/json` 对非法 UTF-8 输出字面 U+FFFD，与旧链字节有差异，测试只对参照归一化，**生产编码器不变**，已有哈希链继续可验证。
+
 说明：
 
 - localhost 下 SFTP 吞吐由 pkg/sftp 的协议行为主导；`sftpConcurrency`/`sftpChunkSize` 的收益要在高延迟链路上才明显
@@ -169,6 +193,19 @@ gh workflow run release.yml --ref main -f tag=v1.9.3
 - **背景**：e4888a6（2026-09-04，v1.5.0 发布前夜）把 execute-command 成功路径从 `result.Text()` 分节文本改为 `commandResultJSON`。MCP 客户端把 text content 原样渲染，而 JSON 里的 `stdout` 是单行转义字符串（换行是字面 `\n`），长输出在终端里被软换行成一整块，可读性差；v1.4.1 及之前的分节文本才是用户与 agent 都易读的形态。
 - **决策**：成功路径默认恢复 `result.Text()`；新增按连接配置 `resultFormat`（`text` 默认 / `json` 可选，见 `SSHConfig.GetResultFormat`）。错误路径保持 JSON（agent 依赖 `code`/`message`/`retriable`/`partial`/`replaySafe` 分支）；background/session-open 的 info JSON 与 list-servers 不变。
 - **兼容性**：默认行为变化——依赖 JSON 形状的消费方在连接配置里显式加 `"resultFormat": "json"` 即可恢复旧行为。
+
+## 设计决策：SSHYard 评审吸收（2026-12-18）
+
+评审底稿见 [docs/topics/sshyard-design-review.md](topics/sshyard-design-review.md)，落地摘要与基准见 [FEATURES.md](FEATURES.md) 第 5–8 节。关键取舍：
+
+- **审批分类主路径是 AST**：用 `mvdan.cc/sh/v3/syntax` 解析并结构化展开子命令，旧正则仅在解析失败时兜底；动态命令与未覆盖语法为 `unknown`（`medium` 及以上才弹窗）。`approvalPatterns` 只把低风险抬到 `medium`，不降低已有更高风险。
+- **同类授权仅限内存会话**：键含连接、MCP 会话、配置代际、连接代际、类别与 scope；断连/热重载/重连即失效。文件编辑永不提供 `similar`。elicitation 超时按拒绝，只有客户端未声明能力或传输失败才 fail-open。
+- **文件编辑 diff 预览不落审计正文**：3 行上下文 unified diff、LCS 250000 上限退化、6000 runes 截断、共用脱敏入口；审计只记 `diffSha256/diffAdded/diffRemoved`。
+- **canonical JSON 手写固定字段顺序**：新增字段为空/零时不写入，差分测试保与旧编码逐字节一致，旧哈希链继续可校验；审计目录收紧为 `0700`。
+- **超大规模目录暂不做流式 READDIR**：先以单次 100000 文件守卫防止内存失控，保留准确总字节进度与聚合语义；待出现真实超大目录需求再按阈值切换流式枚举。
+- **SFTP 通道池配基准决定**：先落“新通道被拒/池忙时回退共享客户端”，再按连接粒度池化（在途 4、空闲 2、60 秒 TTL、幂等重试、取消隔离）；`sftpDedicatedConn` 独立池不混用。localhost 基准只用于确认没有回退，高延迟链路（>50 ms RTT）的收益仍需实测。
+- **keepalive 改为流量判活**：宽限窗口内收到任意服务器流量即视为存活，保持单探测在途；热重载取消在飞 dial 并在写回前校验连接代际。
+- **测试验证矩阵（v1.11.0）**：WSL Ubuntu-22.04（Go 1.27.1）`go test -race ./...` 全绿；`go test -tags integration ./internal/manager/` 320 项全 PASS（50.6s）；`golangci-lint run ./...` 0 issues；`go vet -tags integration ./...`、`TestStructureGate` 通过；MCP stdio e2e 覆盖 import/skill/hostkey/审批 similar/file-edit diff/审计元数据/audit-verify。
 
 ## 设计决策：稳定性与上下文收敛（2026-10-31）
 

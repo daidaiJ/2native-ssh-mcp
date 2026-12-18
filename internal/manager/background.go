@@ -53,6 +53,11 @@ type SessionOpenOptions struct {
 	// Approval is the destructive-command gate outcome for the audit record
 	// of the detached command ("" means the gate did not need to ask).
 	Approval string
+	// Risk, Category and Decider carry the classification metadata into the
+	// audit record of the detached command.
+	Risk     string
+	Category string
+	Decider  string
 	// AuditCommand is the readable equivalent of CmdString, used for the
 	// whitelist/blacklist check and the audit record when the executed text
 	// is a machine-generated rendering (argv mode, staged scriptFile).
@@ -175,7 +180,7 @@ func (m *Manager) openOrReuseSession(ctx context.Context, sessionName, connectio
 		return nil, err
 	}
 
-	sh, err := newShellSession(client, cfg)
+	sh, err := newPOSIXShellSession(client, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -523,8 +528,9 @@ func (m *Manager) runDetachedExec(ctx context.Context, client *ssh.Client, scrip
 	var stdout, stderr bytes.Buffer
 	session.Stdout = &stdout
 	session.Stderr = &stderr
+	session.Stdin = strings.NewReader(script)
 
-	if err := session.Start(script); err != nil {
+	if err := session.Start("sh -s"); err != nil {
 		return "", newToolError(CodeCommandExecutionError,
 			fmt.Sprintf("Command execution error: %v", err), true)
 	}

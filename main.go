@@ -68,6 +68,15 @@ func main() {
 		case "audit-verify":
 			runAuditVerify(args[1:])
 			return
+		case "import-ssh-config":
+			runImportSSHConfig(args[1:])
+			return
+		case "install-skill":
+			runInstallSkill(args[1:])
+			return
+		case "hostkey":
+			runHostkey(args[1:])
+			return
 		case "version":
 			fmt.Println(version)
 			return

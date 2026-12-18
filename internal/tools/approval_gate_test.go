@@ -9,6 +9,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"2native-ssh-mcp/internal/approval"
 	"2native-ssh-mcp/internal/config"
 	"2native-ssh-mcp/internal/manager"
 )
@@ -20,6 +21,7 @@ type mockApprovalSession struct {
 	result    *mcp.ElicitationResult
 	err       error
 	requested *mcp.ElicitationRequest
+	requests  int
 }
 
 func (s *mockApprovalSession) Initialize()       {}
@@ -30,6 +32,7 @@ func (s *mockApprovalSession) NotificationChannel() chan<- mcp.JSONRPCNotificati
 func (s *mockApprovalSession) SessionID() string { return s.sessionID }
 func (s *mockApprovalSession) RequestElicitation(_ context.Context, request mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
 	s.requested = &request
+	s.requests++
 	return s.result, s.err
 }
 
@@ -48,39 +51,64 @@ func askConfig() *config.SSHConfig {
 	}
 }
 
+func acceptDecision(decision string) *mcp.ElicitationResult {
+	return &mcp.ElicitationResult{
+		ElicitationResponse: mcp.ElicitationResponse{
+			Action:  mcp.ElicitationResponseActionAccept,
+			Content: map[string]any{"decision": decision},
+		},
+	}
+}
+
 func TestGateAutoModeNeverAsks(t *testing.T) {
 	// No session in the context: if the gate tried to elicit, it would
 	// produce a fail-open note. auto mode must stay completely silent.
-	proceed, note, outcome, decline := approvalGate(context.Background(), nil, &config.SSHConfig{Name: "dev", ApprovalMode: config.ApprovalModeAuto}, "rm -rf /")
-	if !proceed || note != "" || decline != nil {
-		t.Fatalf("auto mode must pass through untouched, got proceed=%v note=%q decline=%v", proceed, note, decline)
+	g := approvalGate(context.Background(), nil, &config.SSHConfig{Name: "dev", ApprovalMode: config.ApprovalModeAuto}, "rm -rf /")
+	if !g.Proceed || g.Note != "" || g.Decline != nil {
+		t.Fatalf("auto mode must pass through untouched, got proceed=%v note=%q decline=%v", g.Proceed, g.Note, g.Decline)
 	}
-	if outcome != manager.ApprovalAuto {
-		t.Fatalf("auto mode must audit as %q, got %q", manager.ApprovalAuto, outcome)
+	if g.Outcome != manager.ApprovalAuto {
+		t.Fatalf("auto mode must audit as %q, got %q", manager.ApprovalAuto, g.Outcome)
+	}
+	if g.Assessment.Risk != approval.RiskCritical || g.Assessment.Category != "delete" {
+		t.Fatalf("auto mode must still classify for audit, got %+v", g.Assessment)
 	}
 }
 
 func TestGateSafeCommandNeverAsks(t *testing.T) {
-	proceed, note, outcome, decline := approvalGate(context.Background(), nil, askConfig(), "ls -la /var/log")
-	if !proceed || note != "" || decline != nil {
-		t.Fatalf("safe command must pass through, got proceed=%v note=%q decline=%v", proceed, note, decline)
+	g := approvalGate(context.Background(), nil, askConfig(), "ls -la /var/log")
+	if !g.Proceed || g.Note != "" || g.Decline != nil {
+		t.Fatalf("safe command must pass through, got proceed=%v note=%q decline=%v", g.Proceed, g.Note, g.Decline)
 	}
-	if outcome != manager.ApprovalNone {
-		t.Fatalf("safe command must audit as %q, got %q", manager.ApprovalNone, outcome)
+	if g.Outcome != manager.ApprovalNone {
+		t.Fatalf("safe command must audit as %q, got %q", manager.ApprovalNone, g.Outcome)
+	}
+	if g.Assessment.Risk != approval.RiskReadonly {
+		t.Fatalf("safe command must classify readonly, got %+v", g.Assessment)
+	}
+}
+
+func TestGateQuotedLookalikeNotGated(t *testing.T) {
+	g := approvalGate(context.Background(), nil, askConfig(), `echo "a && rm -rf /"`)
+	if !g.Proceed || g.Outcome != manager.ApprovalNone || g.Assessment.Destructive() {
+		t.Fatalf("quoted text must not trigger the gate, got %+v", g)
 	}
 }
 
 func TestGateFailOpenWithoutSession(t *testing.T) {
 	// No elicitation-capable session: command still runs, note appended.
-	proceed, note, outcome, decline := approvalGate(context.Background(), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if !proceed || decline != nil {
-		t.Fatalf("fail-open must proceed without a decline result, got proceed=%v decline=%v", proceed, decline)
+	g := approvalGate(context.Background(), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if !g.Proceed || g.Decline != nil {
+		t.Fatalf("fail-open must proceed without a decline result, got proceed=%v decline=%v", g.Proceed, g.Decline)
 	}
-	if note == "" || !contains(note, "does not support MCP elicitation") || !contains(note, `"prod"`) {
-		t.Fatalf("note must name the connection and the reason, got %q", note)
+	if g.Note == "" || !contains(g.Note, "does not support MCP elicitation") || !contains(g.Note, `"prod"`) {
+		t.Fatalf("note must name the connection and the reason, got %q", g.Note)
 	}
-	if outcome != manager.ApprovalFailOpen {
-		t.Fatalf("fail-open must audit as %q, got %q", manager.ApprovalFailOpen, outcome)
+	if g.Outcome != manager.ApprovalFailOpen {
+		t.Fatalf("fail-open must audit as %q, got %q", manager.ApprovalFailOpen, g.Outcome)
+	}
+	if g.Assessment.Risk != approval.RiskMedium || !g.Assessment.Similar {
+		t.Fatalf("temp delete should be medium/similar, got %+v", g.Assessment)
 	}
 }
 
@@ -107,16 +135,15 @@ func TestWrapWithGateResolvesNewSessionConnection(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := server.NewMCPServer("test", "1.0.0", server.WithElicitation())
-			proceed, note, outcome, decline := wrapWithGate(
-				context.Background(), srv, m, "new-session", tt.connectionName, "rm -rf /tmp/build")
-			if !proceed || decline != nil {
-				t.Fatalf("fail-open must proceed without a decline result, got proceed=%v decline=%v", proceed, decline)
+			g := wrapWithGate(context.Background(), srv, m, "new-session", tt.connectionName, "rm -rf /tmp/build")
+			if !g.Proceed || g.Decline != nil {
+				t.Fatalf("fail-open must proceed without a decline result, got proceed=%v decline=%v", g.Proceed, g.Decline)
 			}
-			if outcome != manager.ApprovalFailOpen {
-				t.Fatalf("new session must be gated by the target connection, got outcome %q", outcome)
+			if g.Outcome != manager.ApprovalFailOpen {
+				t.Fatalf("new session must be gated by the target connection, got outcome %q", g.Outcome)
 			}
-			if !contains(note, "does not support MCP elicitation") || !contains(note, tt.wantConnection) {
-				t.Fatalf("note must name the resolved connection and the reason, got %q", note)
+			if !contains(g.Note, "does not support MCP elicitation") || !contains(g.Note, tt.wantConnection) {
+				t.Fatalf("note must name the resolved connection and the reason, got %q", g.Note)
 			}
 		})
 	}
@@ -124,15 +151,15 @@ func TestWrapWithGateResolvesNewSessionConnection(t *testing.T) {
 
 func TestGateFailOpenOnTransportError(t *testing.T) {
 	s := &mockApprovalSession{sessionID: "s1", err: context.DeadlineExceeded}
-	proceed, note, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if !proceed || decline != nil {
-		t.Fatalf("transport error must fail open, got proceed=%v decline=%v", proceed, decline)
+	g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if !g.Proceed || g.Decline != nil {
+		t.Fatalf("transport error must fail open, got proceed=%v decline=%v", g.Proceed, g.Decline)
 	}
-	if !contains(note, "elicitation failed") {
-		t.Fatalf("note must mention the elicitation failure, got %q", note)
+	if !contains(g.Note, "elicitation failed") {
+		t.Fatalf("note must mention the elicitation failure, got %q", g.Note)
 	}
-	if outcome != manager.ApprovalFailOpen {
-		t.Fatalf("transport error must audit as %q, got %q", manager.ApprovalFailOpen, outcome)
+	if g.Outcome != manager.ApprovalFailOpen || g.Decider != manager.DeciderPolicy {
+		t.Fatalf("transport error must audit fail-open/policy, got %q/%q", g.Outcome, g.Decider)
 	}
 	if s.requested == nil {
 		t.Fatal("expected an elicitation request to be sent")
@@ -143,14 +170,14 @@ func TestGateDeclineBlocks(t *testing.T) {
 	s := &mockApprovalSession{sessionID: "s1", result: &mcp.ElicitationResult{
 		ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionDecline},
 	}}
-	proceed, note, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if proceed || note != "" || decline == nil {
-		t.Fatalf("decline must block with a decline result, got proceed=%v note=%q decline=%v", proceed, note, decline)
+	g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if g.Proceed || g.Note != "" || g.Decline == nil {
+		t.Fatalf("decline must block with a decline result, got proceed=%v note=%q decline=%v", g.Proceed, g.Note, g.Decline)
 	}
-	if outcome != manager.ApprovalDeclined {
-		t.Fatalf("decline must audit as %q, got %q", manager.ApprovalDeclined, outcome)
+	if g.Outcome != manager.ApprovalDeclined || g.Decider != manager.DeciderUser {
+		t.Fatalf("decline must audit as %q by user, got %q/%q", manager.ApprovalDeclined, g.Outcome, g.Decider)
 	}
-	text := resultText(t, decline)
+	text := resultText(t, g.Decline)
 	if !contains(text, `"executed": false`) {
 		t.Fatalf("decline result must report executed=false, got %s", text)
 	}
@@ -160,52 +187,172 @@ func TestGateCancelBlocks(t *testing.T) {
 	s := &mockApprovalSession{sessionID: "s1", result: &mcp.ElicitationResult{
 		ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionCancel},
 	}}
-	proceed, _, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if proceed || decline == nil {
-		t.Fatalf("cancel must block, got proceed=%v decline=%v", proceed, decline)
+	g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if g.Proceed || g.Decline == nil {
+		t.Fatalf("cancel must block, got proceed=%v decline=%v", g.Proceed, g.Decline)
 	}
-	if outcome != manager.ApprovalDeclined {
-		t.Fatalf("cancel must audit as %q, got %q", manager.ApprovalDeclined, outcome)
-	}
-}
-
-func TestGateAcceptProceeds(t *testing.T) {
-	s := &mockApprovalSession{sessionID: "s1", result: &mcp.ElicitationResult{
-		ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept},
-	}}
-	proceed, note, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if !proceed || note != "" || decline != nil {
-		t.Fatalf("accept must proceed cleanly, got proceed=%v note=%q decline=%v", proceed, note, decline)
-	}
-	if outcome != manager.ApprovalAccepted {
-		t.Fatalf("accept must audit as %q, got %q", manager.ApprovalAccepted, outcome)
+	if g.Outcome != manager.ApprovalDeclined {
+		t.Fatalf("cancel must audit as %q, got %q", manager.ApprovalDeclined, g.Outcome)
 	}
 }
 
-func TestGateAcceptWithConfirmFalseBlocks(t *testing.T) {
+func TestGateAcceptOnceProceeds(t *testing.T) {
+	s := &mockApprovalSession{sessionID: "s1", result: acceptDecision("once")}
+	g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if !g.Proceed || g.Note != "" || g.Decline != nil {
+		t.Fatalf("once must proceed cleanly, got proceed=%v note=%q decline=%v", g.Proceed, g.Note, g.Decline)
+	}
+	if g.Outcome != manager.ApprovalAccepted || g.Decider != manager.DeciderUser {
+		t.Fatalf("once must audit accepted/user, got %q/%q", g.Outcome, g.Decider)
+	}
+}
+
+func TestGateLegacyConfirmStillWorks(t *testing.T) {
 	s := &mockApprovalSession{sessionID: "s1", result: &mcp.ElicitationResult{
 		ElicitationResponse: mcp.ElicitationResponse{
 			Action:  mcp.ElicitationResponseActionAccept,
 			Content: map[string]any{"confirm": false},
 		},
 	}}
-	proceed, _, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if proceed || decline == nil {
-		t.Fatalf("accept with confirm=false must block, got proceed=%v decline=%v", proceed, decline)
+	g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if g.Proceed || g.Decline == nil || g.Outcome != manager.ApprovalDeclined {
+		t.Fatalf("legacy confirm=false must block, got %+v", g)
 	}
-	if outcome != manager.ApprovalDeclined {
-		t.Fatalf("confirm=false must audit as %q, got %q", manager.ApprovalDeclined, outcome)
+	s.result.Content = map[string]any{"confirm": true}
+	g = approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if !g.Proceed || g.Outcome != manager.ApprovalAccepted {
+		t.Fatalf("legacy confirm=true must proceed, got %+v", g)
 	}
 }
 
-func TestGateElicitationMessageCarriesCommandAndReason(t *testing.T) {
-	s := &mockApprovalSession{sessionID: "s1", result: &mcp.ElicitationResult{
-		ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept},
-	}}
-	_, _, _, _ = approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+func TestGateMissingOrInvalidDecisionBlocks(t *testing.T) {
+	cases := []map[string]any{
+		nil,
+		{"decision": "maybe"},
+		{"decision": 1},
+		{"decision": "similar"}, // not offered (no session key and allowSimilar false)
+	}
+	for _, content := range cases {
+		s := &mockApprovalSession{sessionID: "s1", result: &mcp.ElicitationResult{
+			ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept, Content: content},
+		}}
+		g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+		if g.Proceed || g.Decline == nil || g.Outcome != manager.ApprovalDeclined {
+			t.Fatalf("content %v must fail closed, got %+v", content, g)
+		}
+	}
+}
+
+func TestGateElicitationMessageCarriesCommandRiskAndReason(t *testing.T) {
+	s := &mockApprovalSession{sessionID: "s1", result: acceptDecision("once")}
+	_ = approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
 	msg := s.requested.Params.Message
-	if !contains(msg, "prod") || !contains(msg, "rm -rf /tmp/build") || !contains(msg, "deletes files") {
-		t.Fatalf("elicitation message must carry connection, command and reason, got %q", msg)
+	for _, want := range []string{"prod", "rm -rf /tmp/build", "deletes files", "Risk: medium", "Category: delete"} {
+		if !contains(msg, want) {
+			t.Fatalf("elicitation message missing %q, got %q", want, msg)
+		}
+	}
+}
+
+func TestGateNoSimilarForCriticalOrUnknown(t *testing.T) {
+	for _, cmd := range []string{"rm -rf /etc", "python3 -c 'print(1)'"} {
+		s := &mockApprovalSession{sessionID: "s1", result: acceptDecision("similar")}
+		g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), cmd)
+		if g.Proceed || g.Outcome != manager.ApprovalDeclined {
+			t.Fatalf("%q must not accept similar, got %+v", cmd, g)
+		}
+		// Schema must not offer similar for these commands.
+		schema := s.requested.Params.RequestedSchema.(map[string]any)
+		props := schema["properties"].(map[string]any)
+		decision := props["decision"].(map[string]any)
+		enum := decision["enum"].([]string)
+		for _, v := range enum {
+			if v == "similar" {
+				t.Fatalf("%q offered similar in schema: %v", cmd, enum)
+			}
+		}
+	}
+}
+
+func TestGateSimilarGrantScopesAndGenerations(t *testing.T) {
+	m, err := manager.New(map[string]*config.SSHConfig{
+		"prod": {Name: "prod", Host: "h", Username: "u", Port: 22, ApprovalMode: config.ApprovalModeAskDestructive},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.NewMCPServer("test", "1.0.0", server.WithElicitation())
+	s := &mockApprovalSession{sessionID: "sess-similar", result: acceptDecision("similar")}
+	ctx := ctxWithSession(s)
+
+	g := wrapWithGate(ctx, srv, m, "", "prod", "rm -rf /tmp/build")
+	if !g.Proceed || g.Outcome != manager.ApprovalAcceptedSimilar || !contains(g.Note, "approval: accepted-similar") {
+		t.Fatalf("similar decision must grant and proceed, got %+v", g)
+	}
+	if s.requests != 1 {
+		t.Fatalf("expected one elicitation, got %d", s.requests)
+	}
+	if msg := s.requested.Params.Message; !contains(msg, `"similar"`) || !contains(msg, "/tmp/build") {
+		t.Fatalf("similar offer must explain the scope, got %q", msg)
+	}
+	// A command whose scope is inside the granted directory reuses the grant.
+	g = wrapWithGate(ctx, srv, m, "", "prod", "rm -rf /tmp/build/nested")
+	if !g.Proceed || g.Outcome != manager.ApprovalAcceptedSimilar || s.requests != 1 {
+		t.Fatalf("nested target must reuse the grant without asking, got %+v requests=%d", g, s.requests)
+	}
+	// A different temp directory is outside the grant and asks again.
+	s.result = acceptDecision("once")
+	g = wrapWithGate(ctx, srv, m, "", "prod", "rm -rf /tmp/other")
+	if !g.Proceed || g.Outcome != manager.ApprovalAccepted || s.requests != 2 {
+		t.Fatalf("target outside scope must ask again, got %+v requests=%d", g, s.requests)
+	}
+	// Another MCP session must not inherit the grant.
+	s2 := &mockApprovalSession{sessionID: "sess-other", result: acceptDecision("once")}
+	g = wrapWithGate(ctxWithSession(s2), srv, m, "", "prod", "rm -rf /tmp/build")
+	if !g.Proceed || g.Outcome != manager.ApprovalAccepted || s2.requests != 1 {
+		t.Fatalf("another client session must ask again, got %+v requests=%d", g, s2.requests)
+	}
+	// Disconnecting the connection bumps its generation and invalidates grants.
+	m.Disconnect("prod")
+	s3 := &mockApprovalSession{sessionID: "sess-similar", result: acceptDecision("once")}
+	g = wrapWithGate(ctxWithSession(s3), srv, m, "", "prod", "rm -rf /tmp/build")
+	if !g.Proceed || g.Outcome != manager.ApprovalAccepted || s3.requests != 1 {
+		t.Fatalf("disconnect must invalidate the grant, got %+v requests=%d", g, s3.requests)
+	}
+}
+
+func TestFileEditGateShowsPreviewWithoutSimilar(t *testing.T) {
+	m, err := manager.New(map[string]*config.SSHConfig{
+		"prod": {Name: "prod", Host: "h", Username: "u", Port: 22, ApprovalMode: config.ApprovalModeAskDestructive},
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.NewMCPServer("test", "1.0.0", server.WithElicitation())
+	s := &mockApprovalSession{sessionID: "s1", result: acceptDecision("once")}
+	g := fileEditApprovalGate(ctxWithSession(s), srv, m, "prod", "replace", "/tmp/app.conf", "", "Unified diff:\n--- a/tmp/app.conf\n+++ b/tmp/app.conf\n-a=1\n+a=2\n")
+	if !g.Proceed || g.Outcome != manager.ApprovalAccepted || g.Assessment.Risk != approval.RiskMedium {
+		t.Fatalf("file edit accept must proceed with medium risk, got %+v", g)
+	}
+	msg := s.requested.Params.Message
+	for _, want := range []string{"File edit", "replace", "/tmp/app.conf", "Unified diff", "-a=1", "+a=2", "Risk: medium", "Category: file-replace"} {
+		if !contains(msg, want) {
+			t.Fatalf("file edit prompt missing %q, got %q", want, msg)
+		}
+	}
+	schema := s.requested.Params.RequestedSchema.(map[string]any)
+	props := schema["properties"].(map[string]any)
+	enum := props["decision"].(map[string]any)["enum"].([]string)
+	for _, v := range enum {
+		if v == "similar" {
+			t.Fatalf("file edits must never offer similar: %v", enum)
+		}
+	}
+	// Even if a client wrongly returns similar, the gate refuses it.
+	s.result = acceptDecision("similar")
+	g = fileEditApprovalGate(ctxWithSession(s), srv, m, "prod", "write", "/tmp/app.conf", "", "new content")
+	if g.Proceed || g.Outcome != manager.ApprovalDeclined {
+		t.Fatalf("file edit similar must be rejected, got %+v", g)
 	}
 }
 
@@ -237,14 +384,14 @@ func TestGateTimeoutFailsClosed(t *testing.T) {
 	defer func() { elicitationTimeout = old }()
 
 	s := &blockingApprovalSession{mockApprovalSession{sessionID: "s1"}}
-	proceed, note, outcome, decline := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
-	if proceed || note != "" || decline == nil {
-		t.Fatalf("timeout must fail closed, got proceed=%v note=%q decline=%v", proceed, note, decline)
+	g := approvalGate(ctxWithSession(s), server.NewMCPServer("test", "1.0.0", server.WithElicitation()), askConfig(), "rm -rf /tmp/build")
+	if g.Proceed || g.Note != "" || g.Decline == nil {
+		t.Fatalf("timeout must fail closed, got proceed=%v note=%q decline=%v", g.Proceed, g.Note, g.Decline)
 	}
-	if outcome != manager.ApprovalTimeout {
-		t.Fatalf("timeout must audit as %q, got %q", manager.ApprovalTimeout, outcome)
+	if g.Outcome != manager.ApprovalTimeout || g.Decider != manager.DeciderUser {
+		t.Fatalf("timeout must audit timeout/user, got %q/%q", g.Outcome, g.Decider)
 	}
-	if text := resultText(t, decline); !contains(text, "did not respond within") {
+	if text := resultText(t, g.Decline); !contains(text, "did not respond within") {
 		t.Fatalf("decline reason must mention the timeout, got %s", text)
 	}
 }

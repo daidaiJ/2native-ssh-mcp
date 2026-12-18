@@ -24,8 +24,12 @@ type RunOptions struct {
 	Pty          *bool
 	Prevalidated bool // skip whitelist/blacklist (internal commands)
 	// Approval is the destructive-command gate outcome for the audit log
-	// ("accepted"/"fail-open"; "" means the gate did not need to ask).
+	// ("accepted"/"accepted-similar"/"fail-open"; "" means the gate did not
+	// need to ask). Risk, Category and Decider carry the assessment metadata.
 	Approval string
+	Risk     string
+	Category string
+	Decider  string
 	// AuditCommand is the readable equivalent of the command that actually
 	// runs, used for whitelist/blacklist matching and written to the audit
 	// record when the executed text is a machine-generated rendering of what
@@ -48,6 +52,7 @@ type RunOptions struct {
 // connection lost). After execution the connection is kept alive according to
 // the keepAlive options (default: keep alive for 10 minutes).
 func (m *Manager) ExecuteCommand(ctx context.Context, cmdString, directory, name string, opts RunOptions) (CommandResult, error) {
+	started := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -109,7 +114,13 @@ func (m *Manager) ExecuteCommand(ctx context.Context, cmdString, directory, name
 		result, err = m.runExecCommand(ctx, client, cfg, cmdString, directory, timeout, key, opts)
 	}
 
-	result, err = m.finalizeCommand(key, cfg, auditCommand, result, err, opts.Approval)
+	result, err = m.finalizeCommand(key, cfg, auditCommand, result, err, commandAudit{
+		Approval: opts.Approval,
+		Risk:     opts.Risk,
+		Category: opts.Category,
+		Decider:  opts.Decider,
+		Duration: time.Since(started),
+	})
 	if len(lintFindings) > 0 {
 		result.Lint = lintFindings
 	}
@@ -192,11 +203,18 @@ func (m *Manager) runExecCommand(ctx context.Context, client *ssh.Client, cfg *c
 		commandToRun = applyCommandTemplate(cfg.CommandTemplate, commandToRun)
 	}
 
-	// The wrapper records the remote shell's PID so the timeout path can
-	// kill the whole process group; the in-band channel Signal alone is
-	// frequently ignored by OpenSSH and leaks the remote process.
-	pidFile := fmt.Sprintf("/tmp/.ssh-mcp-%s.pid", randomID("pid"))
-	commandToRun = buildPIDWrapperScript(commandToRun, pidFile)
+	usePty := cfg.GetPty()
+	if opts.Pty != nil {
+		usePty = *opts.Pty
+	}
+
+	// Internal commands run through "sh -s" with a POSIX script on stdin
+	// (encoded in the exec request when a PTY is requested), so the login
+	// shell only has to execute a portable command regardless of its syntax.
+	// The wrapper prints a random start marker naming the process (group) id
+	// used by timeout cleanup and proving the command started.
+	tracker := newMarkerTracker()
+	script := buildExecScript(commandToRun, tracker.prefixString(), usePty)
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -205,10 +223,6 @@ func (m *Manager) runExecCommand(ctx context.Context, client *ssh.Client, cfg *c
 	}
 	defer session.Close()
 
-	usePty := cfg.GetPty()
-	if opts.Pty != nil {
-		usePty = *opts.Pty
-	}
 	if usePty {
 		if err := session.RequestPty("xterm", 80, 24, ssh.TerminalModes{}); err != nil {
 			return CommandResult{}, newToolError(CodeCommandExecutionError,
@@ -228,10 +242,18 @@ func (m *Manager) runExecCommand(ctx context.Context, client *ssh.Client, cfg *c
 	budget.Store(int32(maxOutput))
 	stdout := &limitedBuffer{max: maxOutput, shared: &budget, onExceed: notifyExceed}
 	stderr := &limitedBuffer{max: maxOutput, shared: &budget, onExceed: notifyExceed}
-	session.Stdout = stdout
-	session.Stderr = stderr
+	outMarker := newMarkerWriter(tracker, stdout)
+	errMarker := newMarkerWriter(tracker, stderr)
+	session.Stdout = outMarker
+	session.Stderr = errMarker
 
-	if err := session.Start(commandToRun); err != nil {
+	if usePty {
+		err = session.Start(ptyExecCommand(script))
+	} else {
+		session.Stdin = strings.NewReader(script)
+		err = session.Start("sh -s")
+	}
+	if err != nil {
 		return CommandResult{}, newToolError(CodeCommandExecutionError,
 			fmt.Sprintf("Command execution error: %v", err), true)
 	}
@@ -239,49 +261,80 @@ func (m *Manager) runExecCommand(ctx context.Context, client *ssh.Client, cfg *c
 	done := make(chan error, 1)
 	go func() { done <- session.Wait() }()
 
-	select {
-	case waitErr := <-done:
-		if stdout.exceeded || stderr.exceeded {
+	abort := func(status string, timeoutMsg string, limitMsg string) (CommandResult, error) {
+		(&remoteCommandContext{client: client, session: session, tracker: tracker, done: done}).kill()
+		session.Close()
+		if status == StatusOutputLimit {
 			res := buildCommandResult(stdout.String(), stderr.String(), -1, StatusOutputLimit, cfg)
 			res.Truncated = true
 			res.ClippedBytes = stdout.dropped + stderr.dropped
-			return res, newToolError(CodeOutputLimitExceeded,
-				fmt.Sprintf("[output truncated] Output exceeded maxOutputBytes=%d and was cut off; the returned output is incomplete (%d bytes discarded) and the command was aborted.",
-					maxOutput, res.ClippedBytes), false)
+			return res, newToolError(CodeOutputLimitExceeded, limitMsg, false)
 		}
-		if waitErr != nil {
-			var exitErr *ssh.ExitError
-			var missing *ssh.ExitMissingError
-			switch {
-			case errors.As(waitErr, &exitErr):
-				// Non-zero exit is a normal result, not a transport error.
-				return buildCommandResult(stdout.String(), stderr.String(), exitErr.ExitStatus(), StatusExited, cfg), nil
-			case errors.As(waitErr, &missing):
-				// Fuchsia sshutil treats ExitMissingError as a connection
-				// failure: the remote never reported an exit status.
-				return buildCommandResult(stdout.String(), stderr.String(), -1, StatusConnectionLost, cfg), newToolError(CodeSSHConnectionLost,
-					"SSH connection dropped during command; the remote process may still be running. Do not replay blindly.", false)
-			default:
-				return buildCommandResult(stdout.String(), stderr.String(), -1, StatusConnectionLost, cfg), newToolError(CodeSSHConnectionLost,
-					"SSH connection dropped during command; the remote process may still be running. Do not replay blindly.", false)
-			}
-		}
-		return buildCommandResult(stdout.String(), stderr.String(), 0, StatusOK, cfg), nil
+		return buildCommandResult(stdout.String(), stderr.String(), -1, StatusTimeout, cfg),
+			ctxToolError(ctx, CodeCommandTimeout, timeoutMsg)
+	}
+
+	select {
+	case waitErr := <-done:
+		return finishExecResult(stdout, stderr, outMarker, errMarker, tracker, waitErr, cfg)
 	case <-exceededCh:
-		(&remoteCommandContext{client: client, session: session, pidFile: pidFile, done: done}).kill()
-		session.Close()
+		limitMsg := fmt.Sprintf("[output truncated] Output exceeded maxOutputBytes=%d and was cut off; the returned output is incomplete (%d bytes discarded) and the command was aborted.",
+			maxOutput, stdout.dropped+stderr.dropped)
+		return abort(StatusOutputLimit, "", limitMsg)
+	case <-ctx.Done():
+		return abort(StatusTimeout, fmt.Sprintf("[timeout] Command timed out after %dms", timeout.Milliseconds()), "")
+	}
+}
+
+// finishExecResult flushes the marker streams and turns the channel wait
+// outcome into a CommandResult. A clean shell exit without a start marker
+// means the wrapper never confirmed the command started.
+func finishExecResult(stdout, stderr *limitedBuffer, outMarker, errMarker *markerWriter,
+	tracker *markerTracker, waitErr error, cfg *config.SSHConfig) (CommandResult, error) {
+	_, _ = outMarker.Finish()
+	_, _ = errMarker.Finish()
+	_, seen := tracker.snapshot()
+
+	if stdout.exceeded || stderr.exceeded {
 		res := buildCommandResult(stdout.String(), stderr.String(), -1, StatusOutputLimit, cfg)
 		res.Truncated = true
 		res.ClippedBytes = stdout.dropped + stderr.dropped
 		return res, newToolError(CodeOutputLimitExceeded,
 			fmt.Sprintf("[output truncated] Output exceeded maxOutputBytes=%d and was cut off; the returned output is incomplete (%d bytes discarded) and the command was aborted.",
-				maxOutput, res.ClippedBytes), false)
-	case <-ctx.Done():
-		(&remoteCommandContext{client: client, session: session, pidFile: pidFile, done: done}).kill()
-		session.Close()
-		return buildCommandResult(stdout.String(), stderr.String(), -1, StatusTimeout, cfg), ctxToolError(ctx, CodeCommandTimeout,
-			fmt.Sprintf("[timeout] Command timed out after %dms", timeout.Milliseconds()))
+				stdout.max, res.ClippedBytes), false)
 	}
+	if waitErr == nil {
+		if !seen {
+			return unconfirmedExecResult(stdout.String(), stderr.String(), 0, cfg)
+		}
+		return buildCommandResult(stdout.String(), stderr.String(), 0, StatusOK, cfg), nil
+	}
+	var exitErr *ssh.ExitError
+	var missing *ssh.ExitMissingError
+	switch {
+	case errors.As(waitErr, &exitErr):
+		if !seen {
+			return unconfirmedExecResult(stdout.String(), stderr.String(), exitErr.ExitStatus(), cfg)
+		}
+		// Non-zero exit is a normal result, not a transport error.
+		return buildCommandResult(stdout.String(), stderr.String(), exitErr.ExitStatus(), StatusExited, cfg), nil
+	case errors.As(waitErr, &missing):
+		// The remote never reported an exit status: treat it as a
+		// connection failure.
+		return buildCommandResult(stdout.String(), stderr.String(), -1, StatusConnectionLost, cfg), newToolError(CodeSSHConnectionLost,
+			"SSH connection dropped during command; the remote process may still be running. Do not replay blindly.", false)
+	default:
+		return buildCommandResult(stdout.String(), stderr.String(), -1, StatusConnectionLost, cfg), newToolError(CodeSSHConnectionLost,
+			"SSH connection dropped during command; the remote process may still be running. Do not replay blindly.", false)
+	}
+}
+
+// unconfirmedExecResult reports a shell exit that never printed the wrapper's
+// start marker: the user command may not have run at all.
+func unconfirmedExecResult(stdout, stderr string, shellExit int, cfg *config.SSHConfig) (CommandResult, error) {
+	res := buildCommandResult(stdout, stderr, -1, StatusStartUnconfirmed, cfg)
+	return res, newToolError(CodeCommandStartUnconfirmed,
+		fmt.Sprintf("[command not confirmed] The remote shell exited (%d) without a start marker from the command wrapper; the command may not have started. Check the remote state before retrying.", shellExit), false)
 }
 
 func compressOpts(cfg *config.SSHConfig) CompressOptions {

@@ -198,13 +198,15 @@ Notes:
 
 | Parameter | Required | Description |
 |---|---|---|
-| `cmdString` | ✅ | The command to execute |
-| `directory` | | Working directory |
+| `cmdString` | | The command to execute; in argv mode, the program itself. `cmdString` or `scriptFile` — at least one |
+| `args` | | argv mode: each argument is quoted byte-for-byte by the server before handing it to the program, with no shell parsing (spaces, quotes, `$`, backslashes, `*` arrive literally); mutually exclusive with `scriptFile` |
+| `scriptFile` | | Local script: read, staged to remote `/tmp` over SFTP, then run (its shebang decides the interpreter, otherwise `scriptInterpreter`, default `sh`); mutually exclusive with `cmdString`/`args` |
+| `directory` | | Working directory (the only way to set the CWD in argv mode) |
 | `connectionName` | | Connection name or alias from list-servers |
 | `timeout` | | Timeout in milliseconds, default from the connection's `commandTimeoutMs` (120000); on timeout the remote process group is killed by PID |
 | `background` | | When `true`, the command is moved to a background session and immediately returns `sessionName`/`logPath`; poll with `session read` (use this for minute-scale jobs instead of raising timeout) |
 
-`pty`, `keepAlive`/`keepAliveDuration` and similar set-once switches live in the connection config (see the config table): they are no longer tool parameters.
+`pty`, `keepAlive`/`keepAliveDuration`, `lintMode`, `scriptCleanup` and similar set-once switches live in the connection config (see the config table): they are no longer tool parameters. Commands run under POSIX `sh` (internally generated wrappers are sent with `sh -s`, so a fish/csh login shell makes no difference); commands needing bash/zsh syntax must explicitly use `bash -c '...'`. An exit code 0 without a valid startup marker returns `COMMAND_START_UNCONFIRMED` (`status: start_unconfirmed`, `executionState: unknown`, with `guidance`) so you can check remote state first.
 
 ### file-transfer
 
@@ -224,11 +226,13 @@ Notes:
 - If remote `<target>.part` already exists and the header matches → resume from breakpoint (a failed concurrent write truncates back to the confirmed prefix and keeps the part); downloads use a temporary file + atomic rename
 - Directory destinations are rejected before transfer (`IsDir` errors early)
 - If source file grows during transfer → automatically appends the tail
-- If local path is not within allowed range (determined by `localPathMode`) → `LOCAL_PATH_NOT_ALLOWED` with message "not within the allowed local paths for this connection"; path traversal attempts containing `..` are rejected with "Path traversal rejected" 
+- If local path is not within allowed range (determined by `localPathMode`) → `LOCAL_PATH_NOT_ALLOWED` with message "not within the allowed local paths for this connection"; path traversal attempts containing `..` are rejected with "Path traversal rejected"
+- SFTP channel pool and fallback: concurrent transfers borrow an SFTP channel per operation (a bounded pool keyed on the underlying `*ssh.Client`: 4 in-flight opens, 2 idle, idle close after 60 s); a reused idle channel that is broken is retried once on a fresh channel for idempotent operations (read/list/download), while side-effecting operations such as upload commit, `posix-rename` and resume writes are never auto-retried. When a new channel is refused (e.g. `MaxSessions 1`) or the pool is full, it falls back to the open base SFTP client (uploads revert to sequential writes) and the result carries `fallbackShared: true` with a log line.
+- Directory transfers cap at **100000 files** per run (counted before tasks are planned); above that they fail immediately and suggest splitting the directory or packaging it. Keepalive liveness accepts any server traffic (data, window updates) within the grace window, so slow links and large transfers are not misjudged.
 
 ### file-edit
 
-Read/write/replace/rollback a small UTF-8 text file (max 256 KiB) over SFTP (exec mode only). Params: `action` (`read`/`write`/`replace`/`rollback`), `remotePath`, `connectionName`, `ifSha256` (required for replace and for overwriting with write; omit to create), `content` for write, `oldText` + `newText` for replace, `changeId` for rollback, optional write/replace `idempotencyKey`. Symlinks are rejected. `read` returns raw sha256/mode/size/text; `redactSecrets: true` redacts text while write/replace still accept caller-supplied content/oldText. `write` creates a new file (mode 0600) or atomically overwrites an existing one (mode preserved); `replace` replaces one unique exact substring. Both use a same-directory temp + posix-rename with hash/mode rechecks (`FILE_CONFLICT` / `REMOTE_STATE_UNKNOWN`), and existing-file edits save a local 0600 backup (state dir, 7-day TTL; may contain plaintext secrets). `rollback` restores only when the remote still matches the after-hash+mode, or removes a created file under the same check (`deleted: true`). `ask-destructive` gates write/replace/rollback with an elicitation showing path + content preview/changeId.
+Read/write/replace/rollback a small UTF-8 text file (max 256 KiB) over SFTP (exec mode only). Params: `action` (`read`/`write`/`replace`/`rollback`), `remotePath`, `connectionName`, `ifSha256` (required for replace and for overwriting with write; omit to create), `content` for write, `oldText` + `newText` for replace, `changeId` for rollback, optional write/replace `idempotencyKey`. Symlinks are rejected. `read` returns raw sha256/mode/size/text; `redactSecrets: true` redacts text while write/replace still accept caller-supplied content/oldText. `write` creates a new file (mode 0600) or atomically overwrites an existing one (mode preserved); `replace` replaces one unique exact substring. Both use a same-directory temp + posix-rename with hash/mode rechecks (`FILE_CONFLICT` / `REMOTE_STATE_UNKNOWN`), and existing-file edits save a local 0600 backup (state dir, 7-day TTL; may contain plaintext secrets). `rollback` restores only when the remote still matches the after-hash+mode, or removes a created file under the same check (`deleted: true`). `ask-destructive` gates write/replace/rollback (and create) with an elicitation showing the path + a 3-line-context unified diff preview (above 250000 LCS cells it degrades to a block diff marked incomplete, truncated at 6000 runes, redacted through the same path as output), full text for new files, or changeId for rollback; decline or timeout leaves the file untouched. File edits never offer a `similar` grant. Audit records carry `remotePath`, `changeId`, `beforeSha256`, `afterSha256`, `mode` and diff stats `diffSha256`/`diffAdded`/`diffRemoved`, never file content or the diff body.
 
 ### list-servers
 
@@ -240,7 +244,7 @@ Lists all connections and active sessions: server metadata, connection status, s
 
 | action | Description |
 |---|---|
-| `open` | Open a session; `background=true` + `cmdString` starts a background task (with `"pty": true` on the connection the job is wrapped in a TTY) |
+| `open` | Open a session; `background=true` + `cmdString` starts a background task (with `"pty": true` on the connection the job is wrapped in a TTY); optional `idempotencyKey` (1–128 bytes) for idempotent starts and restart recovery |
 | `read` | Poll output from a background session (`offset` omitted/negative = continue reading, `0` = reread from beginning; `waitMs` blocks up to 30s for data or job exit when there is no new output) |
 | `close` | Close the session and stop the background process (**idempotent**, can be called repeatedly) |
 | `list` | List all sessions (optionally filtered by `connectionName`) |
@@ -255,11 +259,13 @@ Adds an optional `sessionName` parameter: executes in an already opened named se
 
 **For long-running / silent tasks, use `execute-command` with `background: true`** (creates a `bg-*` session and returns `sessionName`/`logPath`), **or `session background=true` + `cmdString`; poll with `read` (`waitMs` blocks for new output — do not busy-loop). Do not run `nohup ... &` or `setsid` via a foreground `execute-command`** — those die when the exec channel closes. Background tasks start in an independent channel without a PTY (new session, detached from sshd process group), **survives connection interruptions**: after disconnection, the session shows `disconnected=true` in `list-servers`, and `read` or `execute-command` with `sessionName` will automatically reconnect; only `action=close` will kill the remote background process.
 
-**After a background job finishes, the session is still retained** (includes remote logs, 60-minute retention TTL), you must call `close` to release resources; `close` can be called repeatedly. `read` can use `offset=0` to reread from the beginning; the returned JSON includes `logPath` (remote log path) and `exitCode` (after job completion). Sessions only exist in memory: they are lost when the stdio process exits (remote logs still remain at `logPath` and can be read separately), only the persistent HTTP daemon can retain sessions across conversations. Repeating `open background=true` on an already finished session will be rejected with the `logPath` hint — close it first or read the old logs. **When the connection is unavailable, `close` cannot confirm the remote job has stopped**: the session remains in the list marked `orphaned=true` (`background` remains true), returns a retriable error, and you can just `close` it again once connectivity is restored. Background log/pid/exit file paths include a one-time random suffix (`/tmp/.2native-ssh-mcp-<session-name>-<id>.log`, etc.), and the `logPath` field always provides the actual path.
+**After a background job finishes, the session is still retained** (includes remote logs, 60-minute retention TTL), you must call `close` to release resources; `close` can be called repeatedly. `read` can use `offset=0` to reread from the beginning; the returned JSON includes `logPath` (remote log path) and `exitCode` (after job completion). Shell channels and CWD exist only in memory; **background job records persist** in the local state dir (default `.ssh-mcp-state`, `--state-dir` / `$global.stateDir`): after a process restart, `session action=list/read/close` and an `idempotencyKey` retry rebuild the logical session from the registry (command hash and paths only, no command body; 7-day TTL cleanup). Unknown start responses carry `submissionState:"unknown"`, `idempotencyKey`/`sessionName`/log and pid/exit paths and `stage`/`admission`/`nextAction`: retry with the same key to check or take over instead of launching a duplicate. Background reads redact statefully (an incomplete trailing line/PEM block is held for the next read; a >64 KiB unbroken line is fully masked; UTF-8 rune boundaries survive chunk splits; `offset` stays raw-byte based). Repeating `open background=true` on an already finished session will be rejected with the `logPath` hint — close it first or read the old logs. **When the connection is unavailable, `close` cannot confirm the remote job has stopped**: the session remains in the list marked `orphaned=true` (`background` remains true), returns a retriable error, and you can just `close` it again once connectivity is restored. Background log/pid/exit file paths include a one-time random suffix (`/tmp/.2native-ssh-mcp-<session-name>-<id>.log`, etc.), and the `logPath` field always provides the actual path.
 
 **Command result notes**:
 - Non-zero exit codes are **normal results** (not errors): successful results are JSON — look at `exitCode` / `status` (`ok`/`exited`) / `stdout` / `stderr`; only validation failures, connection failures, timeouts, output limits exceeded, and connection interruptions are reported as error JSON (`code`/`message`/`retriable` plus partial `stdout`/`stderr`)
 - Connection interruptions report `SSH_CONNECTION_LOST` (`retriable=false`), the remote process may still be running, **do not blindly retry**; the error JSON includes partial `stdout`/`stderr` and `replaySafe: false`
+- An exit code 0 with no valid startup marker reports `COMMAND_START_UNCONFIRMED` (`status: start_unconfirmed`, `executionState: unknown`, `guidance`) — check remote state before treating it as success; user commands run under POSIX `sh` (use `bash -c '...'` when bash/zsh syntax is needed)
+- Bastion rejection markers (`No PTY requested`, `please select one of the assets`, …) in output or errors attach `bastionGuidance` (a `[bastion]` text section): switch to `transportMode: "shell"` with a suitable `commandTemplate`, or have the operator select the asset interactively; do not retry blindly
 - The `timeout` for foreground commands must be greater than the actual execution time (the connection's `commandTimeoutMs`, default 120000, applies otherwise); on timeout the remote process group is killed by PID (channel Signal is only a fallback), so timed-out commands do not leak remote processes
 - Output ≥8KB (`outputSpillThreshold`, `-1` to disable) spills the full output to local `.ssh-mcp-out/` (`outputSpillDir` configurable, keeps the newest 32, Unix 0600); the result carries only a notice + short preview; Agent should Grep/Read that local file, not re-run the command remotely
 - **Truncation is labelled**: hitting `maxOutputBytes` sets `truncated: true` and `clippedBytes` in the error JSON and says the returned output is incomplete; light compression names the omitted line count; a `session action=read` cut by `maxBytes` returns `truncated` / `remainingBytes` and tells the caller to continue from the returned `offset` — never treat these as the complete output
@@ -282,6 +288,10 @@ Commands:
   uninstall   Uninstall auto-start
   version     Show version
   help        Show help
+  audit-verify Verify a connection's tamper-evident audit hash chain (--file <path> or --config-file <path>)
+  import-ssh-config Preview or import hosts from ~/.ssh/config into a config file (--ssh-config-file, --config-file, --host, --write, --conflict skip|overwrite|rename)
+  install-skill Install embedded skills into existing client directories (--target claude|codex|agents|all, --status, --remove)
+  hostkey forget <host[:port]> Remove matching lines from known_hosts (--known-hosts-file / --config-file)
 
 Connection options:
   --config-file <path>             Load server configuration from JSON file
@@ -297,6 +307,7 @@ Connection options:
   --command-template <template>
   --pty / --try-keyboard
   --command-log-size <n> / --command-log-dir <dir> / --command-log-only-success
+  audit-verify: 2native-ssh-mcp audit-verify --file <path> or --config-file <path>
   --pre-connect                     Pre-connect all servers before startup (fail-fast if any fails)
 
   --allow-insecure-config-perms    Skip configuration file permission checks (not recommended, development only; can also be declared in $global of config file)
@@ -310,7 +321,7 @@ Server options:
 
 ## Config hot reload
 
-With `--config-file`, changes are watched by default (~1s polling; `--hot-reload=false` disables) and applied without a restart: added connections work immediately; removed connections are disconnected; transport-setting changes disconnect and reconnect on next use; policy/output edits apply live; invalid edits keep the old config. HTTP listen address/token and `--state-dir` require a restart.
+With `--config-file`, changes are watched by default (~1s polling; `--hot-reload=false` disables) and applied without a restart: added connections work immediately; removed connections are disconnected; transport-setting changes disconnect and reconnect on next use; policy/output edits apply live; invalid edits keep the old config. Reloading, removing or modifying a connection cancels that connection's in-flight SSH dial (cancelable context); before a completed dial writes back, the connection generation and config table are checked, and a superseded connection has its client closed and returns a retryable error. Existing audit logs are reconfigured in place rather than reopened, preserving the hash chain. HTTP listen address/token and `--state-dir` require a restart.
 
 ## Configuration Reference
 
@@ -320,8 +331,8 @@ With `--config-file`, changes are watched by default (~1s polling; `--hot-reload
 | `description` / `business` / `aliases` / `notes` | empty | Metadata for list-servers: purpose, business area, aliases, notes |
 | `transportMode` | `exec` | `shell` is for jump host scenarios; **requires a remote POSIX `sh`-compatible interactive shell** (depends on `PS1`, `stty`, `printf`, `export`), for csh/tcsh/fish jump hosts use `exec` + `commandTemplate` |
 | `commandWhitelist` / `commandBlacklist` | empty | Regex whitelist/blacklist for commands |
-| `approvalMode` | `auto` | `ask-destructive`: execute-command prompts the human via MCP elicitation before running a destructive command (declined = not executed); fails open with an advisory note when the client cannot prompt |
-| `approvalPatterns` / `approvalExemptPatterns` | empty | User regexes widening / exempting the destructive set (exemptions win); `$global` defaults, per-connection overrides |
+| `approvalMode` | `auto` | `ask-destructive`: execute-command (`medium` risk and above) and file-edit prompt the human via MCP elicitation before running (declined = not executed); classification is primarily the Shell AST with subcommand semantics, regexes only as a parse-failure fallback; options `decision: once\|similar\|deny` (old `confirm` accepted), prompt timeout counts as deny; fails open with an advisory note only when the client has no elicitation or the transport fails |
+| `approvalPatterns` / `approvalExemptPatterns` | empty | User regexes widening the prompt set (raise low risk to `medium`, never lower a higher risk) / exempting it (highest priority); `$global` defaults, per-connection overrides |
 | `allowedLocalPaths` / `allowedRemotePaths` | empty | Path whitelist for file transfers |
 | `localPathMode` | `cwd` | Local path restriction: `cwd` (process working directory + `allowedLocalPaths`) / `list` (only `allowedLocalPaths`) / `any` (unrestricted) |
 | `commandLogSize` | 20 | Recent-display window size (0 disables the audit log) |
@@ -335,9 +346,9 @@ With `--config-file`, changes are watched by default (~1s polling; `--hot-reload
 | `historyFromLog` | false | Supplements sparse remote `history` output (<10 entries) from the MCP command log (tail-deduped); mechanism in [FEATURES](FEATURES.en.md#mechanism-notes) |
 | `utf8Sanitize` | true | Output encoding is never assumed UTF-8: invalid sequences become `\xNN` byte escapes flagged `nonUtf8`; set false to keep raw bytes |
 | `algorithms` | empty | kex/cipher/serverHostKey/hmac negotiation |
-| `hostKeyCheck` | `accept-new` | Host key verification: `accept-new` (accept after unknown record) / `strict` (reject unknown) / `none` (no verification); automatically creates `known_hosts` file and its directory (e.g., `~/.ssh`) if they don't exist |
+| `hostKeyCheck` | `accept-new` | Host key verification: `accept-new` (accept after unknown record) / `strict` (reject unknown) / `none` (no verification); automatically creates `known_hosts` file and its directory (e.g., `~/.ssh`) if they don't exist. `hostKeyCheck`/`knownHostsFile` inside JSON connection objects are now honored (a mapping omission was fixed) |
 | `knownHostsFile` | `~/.ssh/known_hosts` | known_hosts file for host key verification |
-| `keepaliveIntervalMs` / `keepaliveCountMax` | 10000 / 3 | SSH keepalive |
+| `keepaliveIntervalMs` / `keepaliveCountMax` | 10000 / 3 | SSH keepalive; any server traffic (data, window updates) within the grace window counts as alive |
 | `commandTimeoutMs` / `connectionTimeoutMs` / `sftpTimeoutMs` | 120000 / 30000 / 300000 | Various timeouts (`commandTimeoutMs` is the foreground command timeout; `sftpTimeoutMs` is a no-progress timeout, each progress refresh restarts the timer) |
 | `maxOutputBytes` | 10485760 | Maximum combined stdout+stderr output per single command, 0 means unlimited; hitting it sets `truncated`/`clippedBytes` and states that the output is incomplete |
 | `outputCompressLight` / `outputCompressThreshold` | true / 4096 | Head/tail compression for large output and its threshold; compressed output names the omitted line count and says the content is incomplete |
@@ -397,13 +408,14 @@ Difference from `commandTemplate: "ssh jumphost <quotedCommand>"`: the template 
 
 ## Audit Log (tamper-evident command history, hash chain)
 
-The audit log is enabled by default (disable with `"commandLogSize": 0`). Each connection's execution records are **appended** as JSON lines to `<commandLogDir>/<connection-name>.jsonl` (Unix file mode 0600). Every line carries the previous line's SHA-256 (`prevHash`), forming a **hash chain**: modifying any line afterwards makes verification fail at that line. **Command output is never recorded** — only who executed what, when, and with what outcome:
+The audit log is enabled by default (disable with `"commandLogSize": 0`). Each connection's execution records are **appended** as JSON lines to `<commandLogDir>/<connection-name>.jsonl` (Unix audit directory mode `0700`, files `0600`). Every line carries the previous line's SHA-256 (`prevHash`), forming a **hash chain**: modifying any line afterwards makes verification fail at that line. **Command output and file diff bodies are never recorded** — only who executed what, when, and with what outcome:
 
 ```json
 {"v":1,"type":"command","ts":"2026-08-22T02:00:00.123Z","connection":"prod","tool":"execute-command","command":"ls -la /tmp","approval":"auto","exitCode":0,"success":true,"prevHash":"000...000","hash":"e3b0..."}
 ```
 
-- Recorded: `execute-command` (success/failure/timeout/killed; approval refusals are logged with `approval=declined`), `file-transfer` (one summary per call, remote path only), named `session` open/close
+- Recorded: `execute-command` (success/failure/timeout/killed; approval refusals are logged with `approval=declined`), `file-transfer` (one summary per call, remote path only), named `session` open/close, file-edit changes
+- New optional fields (written into the canonical JSON only when non-empty/non-zero): `risk` / `category` / `decider` / `approval` / `durationMs` / `outputBytes`, plus `diffSha256` / `diffAdded` / `diffRemoved` for file edits (no diff body). The canonical JSON is now a hand-written fixed-field-order encoder; a differential test guarantees byte-for-byte equality with the old `map+encoding/json` output, so **existing hash chains keep verifying**
 - Flush policy `commandLogFlushMs` (ms; global CLI `--command-log-flush-ms`): default 5000 = records buffer and flush in batches at 5 s / 32 records / 256 KiB, whichever comes first; graceful shutdown flushes the tail (a hard crash can lose the last ≤5 s). `0` = write-through: each record is on disk before the command result returns (strictest; ~13 µs per record, ~8 µs batched — negligible next to the SSH round trip). Tiered hardening guidance: [SECURITY.en.md](../SECURITY.en.md#hardening-levels)
 - **Failed commands are always written to disk** (internal audit needs the failure trail); `commandLogOnlySuccess: true` only affects the `recent=` display window in `list-servers` (which keeps showing successful commands only)
 - `commandLogSize` only controls the in-memory display window (default 20) loaded across restarts — it **no longer truncates the disk file**. Files rotate at 16 MiB or 10000 lines (whichever comes first) into `<connection>.jsonl.<UTC-timestamp>`; the new file starts with a `chain-start` record linking the old tail hash, so the chain never breaks across files
@@ -411,13 +423,38 @@ The audit log is enabled by default (disable with `"commandLogSize": 0`). Each c
 - Upgrade compatibility: a legacy `<connection-name>.log` found at startup is renamed to `<connection-name>.log.legacy` and a new chain starts (one stderr notice); old lines are never spliced into the new chain
 - Global defaults: `--command-log-size <n>` / `--command-log-dir <dir>`; per-connection override: `commandLogSize` / `commandLogDir` / `commandLogOnlySuccess`
 
+## Helper CLI Usage
+
+```bash
+# Preview hosts from ~/.ssh/config, then write into the config file (backup first, atomic replace, 0600)
+2native-ssh-mcp import-ssh-config --ssh-config-file ~/.ssh/config --config-file config.json --host 'prod-*'
+2native-ssh-mcp import-ssh-config --config-file config.json --host 'prod-*' --write --conflict skip
+
+# Install/refresh the embedded skills (only existing client roots; --status inspects, --remove uninstalls)
+2native-ssh-mcp install-skill --target all --status
+2native-ssh-mcp install-skill --target all
+
+# After the server rekeys, remove the stale known_hosts line
+2native-ssh-mcp hostkey forget example.com:2222 --config-file config.json
+
+# Verify the audit hash chain
+2native-ssh-mcp audit-verify --file .ssh-mcp-logs/prod.jsonl
+2native-ssh-mcp audit-verify --config-file config.json
+```
+
+- `import-ssh-config`: preview only by default; before `--write` it validates the target JSON, keeps `$global` and untouched connections/unknown fields, backs up and atomically replaces the file (`0600`); `IdentityFile` picks only the first existing readable file; multi-hop `ProxyJump` resolves each hop into an existing or newly imported connection and builds a `via` chain; never imports passwords, `ProxyCommand`, `LocalCommand` or other executable directives, and lists unknown directives in the preview.
+- `install-skill`: both skills are embedded in the binary; only existing client roots are written (no `~/.claude` creation); every path component is `Lstat`-checked against symlinks; existing files are classified by the `<!-- managed-by: 2native-ssh-mcp skill=... -->` marker — differing content is `stale` and refreshed, an unmarked same-name file reports `conflict` and is never overwritten; writes use a same-directory temp file plus rename.
+- `hostkey forget`: explicitly removes matching `known_hosts` lines (`--config-file` resolves host/port and `knownHostsFile` from a connection name/alias); the server never rewrites existing keys on its own.
+- `audit-verify`: exit code 2 means a broken chain or a legacy-format log; exit code 1 is a program error.
+
 ## Security
 
 - On startup, checks `--config-file` permissions (Unix: `chmod 600` for file / `chmod 700` for directory; Windows: restricts ACL modification permissions), can be skipped with `--allow-insecure-config-perms` or `$global.allowInsecureConfigPerms: true` in the configuration file (not recommended, development only)
 - Output redaction is off by default (`redactSecrets: true` enables it per connection): Bearer tokens, PEM private key blocks, `password=`/`token=` patterns, etc.; when on, spilled files also contain redacted content
 - On timeout or output limit exceeded, sends SIGTERM/SIGKILL to the remote process group by PID (exec; channel Signal is only a fallback) or Ctrl-C (shell/session)
 - MCP tools are annotated with `readOnlyHint` / `destructiveHint`, allowing clients to restrict dangerous operations accordingly
-- Optional destructive-command approval gate: `approvalMode: "ask-destructive"` (per connection or `$global`). The built-in classifier flags rm/reboot/mkfs-style commands and prompts via MCP elicitation first; `approvalPatterns` adds what *you* consider dangerous, `approvalExemptPatterns` exempts what you consider safe — gray areas are entirely yours, there is no un-overridable built-in denylist
+- Optional destructive-command approval gate: `approvalMode: "ask-destructive"` (per connection or `$global`); classification is primarily the Shell AST with subcommand semantics (regex fallback only when parsing fails), risk tiers `readonly/low/medium/high/critical/unknown`, and `medium` and above prompt via MCP elicitation before execute-command and file-edit (file-edit shows a redacted 3-line-context diff); `similar` grants are offered only for `medium` risk with a valid scope, held in memory, and invalidated on disconnect/hot reload/reconnect, while file edits never offer `similar`; prompt timeout counts as deny, and fail-open happens only without client elicitation support or on transport failure; `approvalPatterns` adds what *you* consider dangerous (raising low risk to medium), `approvalExemptPatterns` exempts what you consider safe (highest priority) — gray areas are entirely yours
+- Host key mismatch errors carry received/expected key types and SHA-256 fingerprints, the `known_hosts` file and line number, and `nextAction`; clean stale lines explicitly with `hostkey forget`
 
 See [SECURITY.en.md](../SECURITY.en.md) for details.
 

@@ -35,7 +35,7 @@ func TestExecTimeoutKillsRemoteProcess(t *testing.T) {
 	// The remote `sleep 60` must be dead within a few seconds.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		res, err := m.ExecuteCommand(context.Background(), "pgrep -f 'sleep 77' | grep -vw $$ | wc -l", "", "ubuntu", RunOptions{})
+		res, err := m.ExecuteCommand(context.Background(), "pgrep -f '^sleep 77$' | wc -l", "", "ubuntu", RunOptions{})
 		if err != nil {
 			t.Fatalf("pgrep failed: %v", err)
 		}

@@ -27,21 +27,30 @@ import (
 // prompts); it is read here and captured by the auth closures, never under
 // the Manager lock: the handshake — and any human prompt inside it — runs
 // without holding the connection table.
-func (m *Manager) dial(ctx context.Context, key string, cfg *config.SSHConfig) (*ssh.Client, error) {
+func (m *Manager) dial(ctx context.Context, key string, cfg *config.SSHConfig) (*ssh.Client, *trafficConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, nil, ctxDialError(ctx, key)
+	}
 	if cfg.Via != "" {
 		return m.dialVia(ctx, key, cfg)
 	}
 	clientConfig, err := prepareClientConfig(cfg, ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
 	timeout := time.Duration(cfg.ConnectionTimeoutMs) * time.Millisecond
 
-	conn, err := m.dialTCP(addr, cfg, timeout)
+	conn, err := m.dialTCP(ctx, addr, cfg, timeout)
 	if err != nil {
-		return nil, newToolError(CodeSSHConnectionFailed,
+		if ctx.Err() != nil {
+			return nil, nil, ctxDialError(ctx, key)
+		}
+		return nil, nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("SSH connection [%s] failed: %v", key, err), true)
 	}
 	// OS-level keepalive detects dead links so the heartbeat can react
@@ -51,23 +60,50 @@ func (m *Manager) dial(ctx context.Context, key string, cfg *config.SSHConfig) (
 		_ = tcpConn.SetKeepAlivePeriod(time.Duration(cfg.KeepaliveIntervalMs) * time.Millisecond)
 	}
 
-	// ssh.NewClientConn does not honor ClientConfig.Timeout during the
-	// handshake (golang/go#21941), so bound it with a deadline on the
-	// underlying conn and clear it afterwards, mirroring Fuchsia
-	// connectToSSH.
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, clientConfig)
-	_ = conn.SetDeadline(time.Time{})
+	client, tracker, err := handshakeSSH(ctx, key, conn, addr, clientConfig, timeout)
 	if err != nil {
-		conn.Close()
+		if ctx.Err() != nil {
+			return nil, nil, ctxDialError(ctx, key)
+		}
 		var te *ToolError
 		if errors.As(err, &te) {
-			return nil, te
+			return nil, nil, te
 		}
-		return nil, newToolError(CodeSSHConnectionFailed,
+		return nil, nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("SSH connection [%s] failed: %v", key, err), true)
 	}
-	return ssh.NewClient(sshConn, chans, reqs), nil
+	return client, tracker, nil
+}
+
+func ctxDialError(ctx context.Context, key string) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return newToolError(CodeSSHConnectionFailed,
+			fmt.Sprintf("SSH connection [%s] failed: %v", key, ctx.Err()), true)
+	}
+	return newToolError(CodeCancelled, fmt.Sprintf("SSH connection [%s] cancelled", key), true)
+}
+
+// handshakeSSH completes the SSH handshake over conn. ssh.NewClientConn does
+// not honor ClientConfig.Timeout during the handshake (golang/go#21941), so
+// the conn gets a deadline and is closed if ctx cancels (for example when a
+// hot reload or Disconnect supersedes an in-flight dial). The returned
+// trafficConn lets the keepalive count any inbound server bytes as liveness.
+func handshakeSSH(ctx context.Context, key string, conn net.Conn, addr string, clientConfig *ssh.ClientConfig, timeout time.Duration) (*ssh.Client, *trafficConn, error) {
+	tracked := newTrafficConn(conn)
+	_ = tracked.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() { _ = tracked.Close() })
+	sshConn, chans, reqs, err := ssh.NewClientConn(tracked, addr, clientConfig)
+	stop()
+	if ctx.Err() != nil {
+		_ = tracked.Close()
+		return nil, nil, ctxDialError(ctx, key)
+	}
+	if err != nil {
+		_ = tracked.Close()
+		return nil, nil, err
+	}
+	_ = tracked.SetDeadline(time.Time{})
+	return ssh.NewClient(sshConn, chans, reqs), tracked, nil
 }
 
 // dialVia reaches the target through a jump host's direct-tcpip channel
@@ -76,48 +112,49 @@ func (m *Manager) dial(ctx context.Context, key string, cfg *config.SSHConfig) (
 // handshake; the inner handshake over the tunnel uses only the target's
 // config (user, auth, host key check, algorithms, timeout). Only the TCP
 // layer changes: the returned client behaves like any direct connection.
-func (m *Manager) dialVia(ctx context.Context, key string, cfg *config.SSHConfig) (*ssh.Client, error) {
+func (m *Manager) dialVia(ctx context.Context, key string, cfg *config.SSHConfig) (*ssh.Client, *trafficConn, error) {
 	viaKey := m.resolveName(cfg.Via)
 	viaCfg := m.configSnapshot(viaKey)
 
 	bastion, err := m.EnsureConnected(ctx, viaKey)
 	if err != nil {
 		te := AsToolError(err)
-		return nil, newToolError(CodeSSHConnectionFailed,
+		return nil, nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("SSH connection [%s] failed: jump host [%s] is unreachable: %s", key, viaKey, te.Message), te.Retriable)
 	}
 
 	clientConfig, err := prepareClientConfig(cfg, ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	addr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
 	logger.Info("Using ProxyJump for [%s] via [%s]", key, viaKey)
 
-	conn, err := bastion.Dial("tcp", addr)
+	conn, err := dialViaConn(ctx, bastion, addr)
 	if err != nil {
-		return nil, newToolError(CodeSSHConnectionFailed,
+		if ctx.Err() != nil {
+			return nil, nil, ctxDialError(ctx, key)
+		}
+		return nil, nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("SSH connection [%s] failed: jump host [%s] could not open a channel to %s: %v", key, viaKey, addr, err), true)
 	}
 
-	// Same handshake-deadline patch as the direct dial: ClientConfig.Timeout
-	// does not cover NewClientConn (golang/go#21941).
 	timeout := time.Duration(cfg.ConnectionTimeoutMs) * time.Millisecond
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, clientConfig)
-	_ = conn.SetDeadline(time.Time{})
+	client, tracker, err := handshakeSSH(ctx, key, conn, addr, clientConfig, timeout)
 	if err != nil {
-		conn.Close()
+		if ctx.Err() != nil {
+			return nil, nil, ctxDialError(ctx, key)
+		}
 		var te *ToolError
 		if errors.As(err, &te) {
-			return nil, te
+			return nil, nil, te
 		}
 		if strings.Contains(err.Error(), "unable to authenticate") {
-			return nil, newToolError(CodeSSHConnectionFailed,
+			return nil, nil, newToolError(CodeSSHConnectionFailed,
 				fmt.Sprintf("SSH connection [%s] failed: target authentication through jump host [%s] rejected: %v", key, viaKey, err), false)
 		}
-		return nil, newToolError(CodeSSHConnectionFailed,
+		return nil, nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("SSH connection [%s] failed: handshake with %s through jump host [%s]: %v", key, addr, viaKey, err), true)
 	}
 
@@ -126,7 +163,31 @@ func (m *Manager) dialVia(ctx context.Context, key string, cfg *config.SSHConfig
 	if viaCfg != nil {
 		m.Touch(viaKey, DefaultKeepAliveDuration)
 	}
-	return ssh.NewClient(sshConn, chans, reqs), nil
+	return client, tracker, nil
+}
+
+// dialViaConn opens the direct-tcpip channel through the jump host, aborting
+// the wait on ctx without closing the shared jump host.
+func dialViaConn(ctx context.Context, bastion *ssh.Client, addr string) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		conn, err := bastion.Dial("tcp", addr)
+		if err == nil && ctx.Err() != nil {
+			_ = conn.Close()
+			conn, err = nil, ctx.Err()
+		}
+		ch <- result{conn: conn, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.conn, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // prepareClientConfig assembles the ssh.ClientConfig for a target connection
@@ -166,13 +227,13 @@ func prepareClientConfig(cfg *config.SSHConfig, ctx context.Context) (*ssh.Clien
 
 // dialTCP opens the TCP connection, going through the configured proxy when
 // present. Returns nil when no proxy is configured (direct dial).
-func (m *Manager) dialTCP(addr string, cfg *config.SSHConfig, timeout time.Duration) (net.Conn, error) {
+func (m *Manager) dialTCP(ctx context.Context, addr string, cfg *config.SSHConfig, timeout time.Duration) (net.Conn, error) {
 	proxyValue := cfg.Proxy
 	if proxyValue == "" {
 		proxyValue = cfg.SocksProxy
 	}
 	if proxyValue == "" {
-		return net.DialTimeout("tcp", addr, timeout)
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
 	}
 
 	u, err := url.Parse(proxyValue)
@@ -183,22 +244,47 @@ func (m *Manager) dialTCP(addr string, cfg *config.SSHConfig, timeout time.Durat
 
 	switch u.Scheme {
 	case "socks", "socks5":
-		var auth *proxy.Auth
-		if u.User != nil {
-			auth = &proxy.Auth{User: u.User.Username()}
-			if pass, ok := u.User.Password(); ok {
-				auth.Password = pass
-			}
-		}
-		dialer, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
-		if err != nil {
-			return nil, err
-		}
-		return dialer.Dial("tcp", addr)
+		return socksProxyDial(ctx, u, addr)
 	case "http", "https":
-		return httpProxyDial(u, addr, timeout)
+		return httpProxyDial(ctx, u, addr, timeout)
 	default:
 		return nil, fmt.Errorf("unsupported proxy protocol '%s'. Use socks://, socks5://, http://, or https://", u.Scheme)
+	}
+}
+
+func socksProxyDial(ctx context.Context, u *url.URL, addr string) (net.Conn, error) {
+	var auth *proxy.Auth
+	if u.User != nil {
+		auth = &proxy.Auth{User: u.User.Username()}
+		if pass, ok := u.User.Password(); ok {
+			auth.Password = pass
+		}
+	}
+	dialer, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
+	if err != nil {
+		return nil, err
+	}
+	if cd, ok := dialer.(proxy.ContextDialer); ok {
+		return cd.DialContext(ctx, "tcp", addr)
+	}
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		conn, err := dialer.Dial("tcp", addr)
+		if err == nil && ctx.Err() != nil {
+			_ = conn.Close()
+			conn, err = nil, ctx.Err()
+		}
+		ch <- result{conn: conn, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.conn, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -210,7 +296,7 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
-func httpProxyDial(u *url.URL, target string, timeout time.Duration) (net.Conn, error) {
+func httpProxyDial(ctx context.Context, u *url.URL, target string, timeout time.Duration) (net.Conn, error) {
 	proxyAddr := u.Host
 	if u.Port() == "" {
 		if u.Scheme == "https" {
@@ -220,17 +306,26 @@ func httpProxyDial(u *url.URL, target string, timeout time.Duration) (net.Conn, 
 		}
 	}
 
-	conn, err := net.DialTimeout("tcp", proxyAddr, timeout)
+	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() { conn.Close() }
+	cleanup := func() { _ = conn.Close() }
+	stop := context.AfterFunc(ctx, cleanup)
+	fail := func(err error) (net.Conn, error) {
+		stop()
+		cleanup()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	if u.Scheme == "https" {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: u.Hostname()})
-		if err := tlsConn.Handshake(); err != nil {
-			cleanup()
-			return nil, err
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return fail(err)
 		}
 		conn = tlsConn
 	}
@@ -242,21 +337,24 @@ func httpProxyDial(u *url.URL, target string, timeout time.Duration) (net.Conn, 
 	}
 	req += "\r\n"
 
-	_ = conn.SetDeadline(time.Now().Add(timeout))
 	if _, err := conn.Write([]byte(req)); err != nil {
-		cleanup()
-		return nil, err
+		return fail(err)
 	}
 
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
 	if err != nil {
-		cleanup()
-		return nil, err
+		return fail(err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		return fail(fmt.Errorf("HTTP proxy CONNECT failed with status %d", resp.StatusCode))
+	}
+	if ctx.Err() != nil || !stop() {
 		cleanup()
-		return nil, fmt.Errorf("HTTP proxy CONNECT failed with status %d", resp.StatusCode)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, context.Canceled
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &bufferedConn{reader: br, Conn: conn}, nil

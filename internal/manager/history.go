@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"2native-ssh-mcp/internal/config"
 )
@@ -28,20 +29,49 @@ var historyCmdPattern = regexp.MustCompile(`^\s*history(?:\s+[1-9]\d*)?\s*$`)
 // the full line counts as one entry — dedupe is best-effort by design).
 var historyNumberedLine = regexp.MustCompile(`^\s*\d+\s{2,}(.*)$`)
 
+// commandAudit carries optional audit metadata for an executed command.
+type commandAudit struct {
+	Approval string
+	Risk     string
+	Category string
+	Decider  string
+	Duration time.Duration
+}
+
+// deciderForApproval maps gate outcomes to the human/policy decider field.
+func deciderForApproval(approval string) string {
+	switch approval {
+	case ApprovalAccepted, ApprovalAcceptedSimilar, ApprovalDeclined, ApprovalTimeout:
+		return DeciderUser
+	default:
+		return DeciderPolicy
+	}
+}
+
 // finalizeCommand records the executed command in the connection's audit
 // log and applies the history-log supplement when enabled. Shared tail of
-// the exec (ExecuteCommand) and named-session (RunInSession) paths. approval
-// is the destructive-command gate outcome ("accepted"/"fail-open"/"" for
-// gate-passed commands); a non-nil err is audited as a failed execution with
-// the error's tool code (timeout, connection lost, ...).
-func (m *Manager) finalizeCommand(key string, cfg *config.SSHConfig, cmdString string, result CommandResult, err error, approval string) (CommandResult, error) {
+// the exec (ExecuteCommand) and named-session (RunInSession) paths. audit
+// carries the gate outcome and assessment metadata; a non-nil err is
+// audited as a failed execution with the error's tool code.
+func (m *Manager) finalizeCommand(key string, cfg *config.SSHConfig, cmdString string, result CommandResult, err error, audit commandAudit) (CommandResult, error) {
+	if result.BastionGuidance == "" {
+		result.BastionGuidance = BastionGuidance(result.Stdout + "\n" + result.Stderr)
+	}
 	success := err == nil && result.ExitCode == 0
+	if audit.Decider == "" {
+		audit.Decider = deciderForApproval(audit.Approval)
+	}
 	r := AuditRecord{
-		Tool:     "execute-command",
-		Command:  cmdString,
-		Approval: approval,
-		ExitCode: result.ExitCode,
-		Success:  success,
+		Tool:        "execute-command",
+		Command:     cmdString,
+		Approval:    audit.Approval,
+		Risk:        audit.Risk,
+		Category:    audit.Category,
+		Decider:     audit.Decider,
+		DurationMs:  audit.Duration.Milliseconds(),
+		OutputBytes: int64(len(result.Stdout) + len(result.Stderr)),
+		ExitCode:    result.ExitCode,
+		Success:     success,
 	}
 	if err != nil {
 		r.ErrorCode = AsToolError(err).Code

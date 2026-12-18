@@ -5,6 +5,7 @@
 | 文档 | 内容 | 状态 |
 |---|---|---|
 | [wingsh-design-review.md](wingsh-design-review.md) | WingSH 源码评审：可吸收的文件编辑、脱敏、后台任务和传输设计 | 归档稿，待按优先级优化 |
+| [sshyard-design-review.md](sshyard-design-review.md) | SSHYard 源码评审：可吸收的登录 Shell、审批、SSH 配置导入、Skill 安装和 SFTP 并发设计 | 已落地（v1.11.0），含落地记录与暂缓决策 |
 
 约定：
 

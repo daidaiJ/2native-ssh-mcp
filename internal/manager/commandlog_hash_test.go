@@ -374,7 +374,7 @@ func TestRejectedCommandAudited(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.DisconnectAll()
-	m.RecordRejectedCommand("", "prod", "rm -rf /tmp/build", ApprovalDeclined)
+	m.RecordRejectedCommand("", "prod", "rm -rf /tmp/build", ApprovalDeclined, "high", "delete", DeciderUser)
 	m.DisconnectAll() // graceful shutdown: flush + close the audit log
 
 	records, err := readAuditRecords(filepath.Join(dir, "prod.jsonl"))

@@ -28,6 +28,7 @@ SSH-based MCP server (Go). Remote command execution + file transfer as MCP tools
 - **Non-zero exit is a normal result, not an error** — read `exitCode` from the text (`[exit code] N`). Errors are reserved for validation/connect failures, `COMMAND_TIMEOUT`, `OUTPUT_LIMIT_EXCEEDED`, and `SSH_CONNECTION_LOST`.
 - **Successful results render as sectioned text by default** — real newlines: `stdout`, then `[stderr]`, `[exit code] N`, and a spill notice when output was persisted. Set `"resultFormat": "json"` on a connection to switch successful results to the structured CommandResult JSON; error paths always stay JSON. `session action=read`/`list` 与 `list-servers` 同样遵循该开关：默认只发文本，`json` 时只发 JSON——同一份数据不再发两遍。
 - **省略 `connectionName`（走 `default` 连接）时，响应会带上实际命中的连接摘要**：文本格式首行为 `connection=default host=<ip> port=<port> aliases=<...>`（无别名则省略），JSON 格式则多出 `connection`/`host`/`port`/`aliases` 字段；后台任务启动响应同样带这一行，**失败结果**（后台启动失败、file-transfer 失败、参数校验失败）也带这些字段。传了 `connectionName` 或 `sessionName` 的调用不重复此信息（`sessionName` 生效时 `connectionName` 被忽略，会话自身已指明主机）。
+- **用户命令统一在 POSIX `sh` 下执行**：内部包装脚本用 `sh -s` 下发（登录 Shell 是 fish/csh 也不影响），依赖 bash/zsh 语法的命令显式写 `bash -c '...'`；`transportMode: shell` 仍要求 POSIX 兼容交互式 Shell。退出码 0 却未见合法启动标记时返回 `COMMAND_START_UNCONFIRMED`（`status: start_unconfirmed`、`executionState: unknown`、带 `guidance`）——先核对远端状态，不要当作成功。
 - **An interrupted call is not a command that did not run.** Timeout, output limit, cancellation and connection loss return `executionState` and a `guidance` string naming the next step, together with `replaySafe: false`. `executionState: "started"` (timeout / output limit / cancelled) means the command did run and its outcome is unknown; `executionState: "unknown"` (`SSH_CONNECTION_LOST`, retriable=false) means it may never have started, may still be running, or may have finished. Verify the remote state (process, service, or an idempotent query) before retrying; never replay a command that is not safe to run twice. The error JSON carries the partial `stdout`/`stderr` either way.
 - Output cap `maxOutputBytes` (default 10 MB, **stdout+stderr combined**) → `OUTPUT_LIMIT_EXCEEDED` (the remote command is aborted when the cap is hit); timeout → `COMMAND_TIMEOUT`.
 - **截断会明说，不要把返回内容当成完整输出**：命中上限的错误 JSON 带 `truncated: true`、`clippedBytes`，`message` 写明返回内容不完整；文本结果尾部有 `[output truncated] ... incomplete`。轻压缩会在正文里写明中间省略，落盘预览会写明“preview is not the complete output”。看到这些标记时，需要完整内容就换用 `grep`/`head`/`tail`/重定向到远端文件，或读 `outputFile`/`logPath`，不要根据残缺输出下结论。
@@ -66,6 +67,8 @@ One tool, `action` param. Progress via `notifications/progress` when client send
 - **Dedup**: destination matches (size+mtime) → skipped. **Resume**: partial destination → continue. Download = temp + atomic rename, stamps remote mtime.
 - Growing source: tail appended after main copy.
 - Concurrent SFTP (16×32 KB per file by default; `sftpConcurrency`/`sftpChunkSize` per connection). Directory transfers move several files at once (`sftpFileConcurrency`, default 4; per connection or `$global`), so a tree of small files is not serialized behind per-file round trips. Single-file transfers verify sha256 on both sides by default; `sftpVerifyChecksum: false` skips that full remote read at the cost of the content check.
+- SFTP 通道池与回退：并发传输按操作借用独立 SFTP 通道（底层 `*ssh.Client` 粒度有界池：在途打开上限 4、空闲上限 2、空闲 60 秒关闭）；复用到的空闲通道若损坏且操作幂等（读/列目录/下载）会在新通道重试一次，上传提交/`posix-rename`/续传写等副作用操作不自动重试。新通道被拒（如 `MaxSessions 1`）或池满时回退到已打开的基础 SFTP 客户端（上传退回顺序写），结果带 `fallbackShared: true`，日志可见。
+- 目录传输上限 **100000 个文件**（先规划任务数），超限直接失败并提示拆分目录或打包。keepalive 以宽限窗口内收到的任意服务器流量（数据、窗口更新）判活，慢链路或大传输中不误判。
 - `sftpDedicatedConn: true`（每连接或 `$global`）：SFTP 单开一条 SSH 连接。sshd 前有影子容器/会话级 overlay 的网关会丢弃复用 shell 会话写入的文件，传输后文件消失时开这个；连接懒创建、空闲 5 分钟回收、复用前探活。
 - 重接会话恢复上下文时优先跑 `history`：连接开了 `historyFromLog` 的话，远程历史过少（<10 条，exec 模式通常为 0）会自动从 MCP 命令日志补齐（尾部去重，`historySupplemented` 字段计数）。
 - **省略 `connectionName`（走 `default` 连接）时**，成功响应与 execute-command 相同：文本首行为 `connection=default host=<ip> port=<port> aliases=<...>`，JSON 里多 `connection`/`host`/`port`/`aliases` 字段；传输失败的结果也带这些字段。
@@ -92,8 +95,8 @@ Small UTF-8 text files (≤ 256 KiB) over SFTP (exec mode only). One tool, `acti
 - `replace` replaces one unique `oldText` occurrence in an existing file; requires `ifSha256`, rejects non-UTF-8 or >256 KiB results. `write`/`replace` both write a same-directory hidden temp (chmod 0600 first), verify its sha256, re-check the target state (hash+mode, or absence for create), `posix-rename`, then verify the final hash+mode. `FILE_CONFLICT` → re-read and retry; `REMOTE_STATE_UNKNOWN` → inspect before retrying.
 - Backup: existing-file writes/replaces store a local backup in the state dir (default `.ssh-mcp-state`, `--state-dir` or `$global.stateDir`; directory 0700, files 0600, 7-day TTL, bounded count/bytes), **before** commit. **Backups may contain plaintext secrets** — protect the state dir like credentials. Newly created files have no backup record file.
 - `rollback` restores the backup only if the remote file still matches `afterSha256`+mode; for a file created by `write` it removes the file only when it still matches `afterSha256`+mode (result has `deleted: true`). Repeated rollback after success is idempotent; mismatch → `FILE_CONFLICT`.
-- `approvalMode: "ask-destructive"` gates `write`/`replace`/`rollback` with an elicitation showing path + content preview (or changeId for rollback); decline/timeout → no modification.
-- Audit records carry `remotePath`, `changeId`, `beforeSha256`, `afterSha256`, `mode` (never file content).
+- `approvalMode: "ask-destructive"` gates `write`/`replace`/`rollback` (and create) with an elicitation showing path + a 3-line-context unified diff preview (LCS > 250000 cells degrades to a block diff marked incomplete, truncated at 6000 runes, redacted with the same path as output), full text for new files, or changeId for rollback; decline/timeout → no modification. **文件编辑永不提供 `similar` 同类授权**。
+- Audit records carry `remotePath`, `changeId`, `beforeSha256`, `afterSha256`, `mode`, plus diff stats `diffSha256`/`diffAdded`/`diffRemoved` (never file content).
 
 ### list-servers
 无参数。返回**服务器**（元数据、状态、最近几条已记录命令）与**活动会话**。先调它来选 `connectionName` 或 `sessionName`——最近命令历史也有助于从上一个会话恢复上下文。**readOnly**。
@@ -168,7 +171,7 @@ session(action=close, sessionName=deploy)
     "sftpFileConcurrency": 4, "sftpVerifyChecksum": true,
     "algorithms": {"kex": ["curve25519-sha256"], "cipher": ["aes128-ctr"]},
     "hostKeyCheck": "accept-new",            // or "strict" / "none"
-    "knownHostsFile": "~/.ssh/known_hosts",
+    "knownHostsFile": "~/.ssh/known_hosts",   // JSON 连接对象里的 hostKeyCheck/knownHostsFile 现已生效
     "keepaliveIntervalMs": 10000, "keepaliveCountMax": 3,
     "commandTimeoutMs": 120000, "connectionTimeoutMs": 30000, "sftpTimeoutMs": 300000,
     "maxOutputBytes": 10485760,
@@ -200,7 +203,8 @@ Auth: password | privateKey (+passphrase, `SSH_MCP_PASSPHRASE` env) | agent (`SS
 - **Foreground `timeout` must exceed the real runtime** — the connection's `commandTimeoutMs` (default 120000) applies otherwise; a longer build needs `timeout` ≥ its duration or it will be cut off with `COMMAND_TIMEOUT`. On timeout the remote process group is killed by PID (channel Signal is only a fallback — OpenSSH often ignores it), so timed-out commands do not leak remote processes.
 - **exec runs without a PTY by default** — a PTY makes tools like docker/npm behave as if interactive and can cause SIGHUP issues on long tasks, so it is opt-in via the connection's `"pty": true`. Background jobs never use a PTY unless that setting is on.
 - **Non-zero exit is a normal result** — check `exitCode`; do not treat `[exit code] 1` as a transport failure.
-- **`approvalMode: "ask-destructive"` 的连接**：`list-servers` 会标注 `approval=ask-destructive` 与本客户端是否支持 elicitation。命中破坏性分类器时会弹窗征询用户（提示中带连接名与实际 host:port）——拒绝/取消则命令不执行，返回 `"executed": false`，不要重试；客户端不支持 elicitation 时命令照常执行（fail-open），结果尾部带提示，此时应先征询用户再发破坏性命令。
+- **`approvalMode: "ask-destructive"` 的连接**：`list-servers` 会标注 `approval=ask-destructive` 与本客户端是否支持 elicitation。分类以 Shell AST + 子命令语义为主（`sudo/env/nohup/setsid/nice/stdbuf/time/exec/timeout/command/xargs/eval/sh -c/su -c` 等结构展开、管道、重定向、命令替换），正则仅解析失败时兜底；风险分 `readonly/low/medium/high/critical/unknown`，`medium` 及以上触发弹窗（提示带连接名、实际 host:port、可读等效命令、风险/类别/原因）。选项 `decision: once|similar|deny`（兼容旧 `confirm`）：拒绝/取消则命令不执行，返回 `"executed": false`，不要重试；`similar` 仅当 `Risk==medium`、scope 合法（非根、无通配）且存在 MCP 会话时开放，键为「连接 + MCP 会话 + configGen + connGen + category + scope」，内存保存，连接断开/配置热重载/重连后失效，命中结果附 `approval: accepted-similar`。弹窗超时按拒绝；只有客户端未声明 elicitation 或传输失败才 fail-open（结果尾部带提示，此时应先征询用户再发破坏性命令）。
+- **堡垒机拒绝标记**：输出或错误命中 `No PTY requested` / `please select one of the assets` 等标记时，结果附 `bastionGuidance`（`[bastion]` 文本段）：改用 `transportMode: "shell"` + 合适的 `commandTemplate`，或让操作者在交互终端选资产；状态无法确认时不要盲目重试，也不要假设命令已执行。
 - **`SSH_CONNECTION_LOST` is not replay-safe** — the command may have partially executed; inspect the partial `stdout` 与 `executionState` before deciding to retry.
 - **过滤放在远端。** 把原始数据搬进对话是最贵的一条路：用 `grep`/`awk`/`head`/`wc`（或 argv 模式、`scriptFile` 暂存脚本）让远端先做筛选，只把结论带回来。已经拉回来的大输出在本地 spill 文件里——直接 Grep 那个文件，不要重跑命令。
 - **看到截断标记就补齐，不要基于残缺输出下判断**：`truncated: true` / `clippedBytes` / `[output truncated]` / `output compressed` / `remainingBytes` 都表示手里不是完整内容。按提示继续读（`session action=read` 用返回的 `offset`），或改用远端过滤/读本地 spill 文件。
@@ -221,6 +225,18 @@ Output is **spilled to a local file** when stdout+stderr reach `outputSpillThres
 
 Secret redaction (Bearer tokens, PEM blocks, `password=`/`token=` lines) is **opt-in** via `"redactSecrets": true` — it is off by default because scanning secret-bearing output is expensive. When it is on, spilled files contain redacted content only.
 
+### Helper CLIs
+```bash
+2native-ssh-mcp import-ssh-config [--ssh-config-file <path>] [--config-file <path>] [--host <pattern>...] [--write] [--conflict skip|overwrite|rename]
+2native-ssh-mcp install-skill [--target claude|codex|agents|all] [--status] [--remove]
+2native-ssh-mcp hostkey forget <host[:port]> [--known-hosts-file <path>] [--config-file <path>]
+2native-ssh-mcp audit-verify --file <path> | --config-file <path>
+```
+- `import-ssh-config` 默认只预览；`--write` 前校验目标 JSON、保留 `$global` 与未涉及连接/未知字段、先备份再原子替换（`0600`）；`IdentityFile` 只取第一个存在且可读的文件，多跳 `ProxyJump` 逐跳解析并建立 `via` 链，不导入密码、`ProxyCommand`、`LocalCommand` 等可执行指令。
+- `install-skill` 的两个 Skill 内嵌于二进制；只写入已存在的客户端根目录，拒绝 symlink；已有文件按 managed 归属标记判断，内容不同自动刷新（`stale`），无标记同名文件报 `conflict` 不覆盖，写入原子。
+- `hostkey forget` 显式删除 `known_hosts` 匹配行（`--config-file` 可按连接名/别名解析主机端口与 `knownHostsFile`）。
+- 审计目录 `0700`、文件 `0600`；`audit-verify` 退出码 2 表示断链或旧格式日志。
+
 ## Config hot reload
 
 使用 `--config-file` 时默认开启（`--hot-reload=false` 关闭）：约每 1 秒按内容摘要检查配置文件，变化后重新走与启动相同的解析/校验/权限检查，再原子发布新连接表（`Manager.ReloadConfigs`）。
@@ -229,6 +245,7 @@ Secret redaction (Bearer tokens, PEM blocks, `password=`/`token=` lines) is **op
 - **校验失败**（JSON 语法、白名单正则、alias 冲突、`via` 非法、权限等）会记录错误并**保留旧配置**；修正文件后再次变化会重试。
 - `$global.resultFormat` 和 `$global` 默认值随重载生效；`--http-addr`、`--http-token`、`$global.httpAddr`/`httpToken` 需要重启 daemon（socket/鉴权中间件不热重建）；`$global.stateDir`/`--state-dir` 也只在启动时确定。
 - 命令日志与连接名绑定：同一连接的日志文件不会重开（窗口/刷盘设置原地更新，避免哈希链断裂）；删除连接会退役其日志，保留已有审计文件。
+- 重载、删除或修改连接时会取消对应在飞的 SSH dial（可取消 context）；dial 完成写回前校验连接代际与配置表，被新配置取代的旧连接会关闭客户端并返回可重试错误。
 
 ## Deployment
 
@@ -296,7 +313,7 @@ git push origin v1.0.1
 
 - **Local WSL**: treat as a normal Linux SSH target (sshd in the distro, `host: 127.0.0.1`). Do **not** launch this server via `"command": "wsl"`. `file-transfer` `localPath` is the MCP process OS — on Windows use `D:\\...`, never `/mnt/c/...` or `\\\\wsl$\\...`; keep Linux builds under `/home`, not `/mnt/c` (9P). If Windows already binds :22, put WSL sshd on another port. NAT: WSL `127.0.0.1` ≠ Windows loopback (HTTP daemon on one side is unreachable from the other). Full recipe: [HUMAN_GUIDE.md](HUMAN_GUIDE.md#连接本地-wsl).
 - Logs → **stderr** only (stdio protocol on stdout).
-- Host keys verified against `known_hosts` by default (`hostKeyCheck: accept-new`): first contact is recorded (file + `~/.ssh` created automatically), later key changes fail with `SSH_HOST_KEY_MISMATCH` (retriable=false). `strict` rejects unknown hosts (`SSH_HOST_KEY_UNKNOWN`); `none` disables verification. A rekeyed server needs its stale `known_hosts` line removed (or `hostKeyCheck: none`).
+- Host keys verified against `known_hosts` by default (`hostKeyCheck: accept-new`): first contact is recorded (file + `~/.ssh` created automatically), later key changes fail with `SSH_HOST_KEY_MISMATCH` (retriable=false) carrying `receivedFingerprint`/`expectedFingerprint` (plus key types), `knownHostsFile`, `knownHostsLine`, `nextAction`; `strict` rejects unknown hosts (`SSH_HOST_KEY_UNKNOWN`) with `receivedFingerprint`, `knownHostsFile`, `nextAction`; `none` disables verification. A rekeyed server needs its stale `known_hosts` line removed with `hostkey forget` (or `hostKeyCheck: none`). `hostKeyCheck`/`knownHostsFile` inside a JSON config connection object are now honored (a mapping omission was fixed).
 - Shell mode serializes commands per connection; no SFTP in shell mode. **`transportMode: shell` requires a POSIX `sh`-compatible interactive shell** (relies on `PS1`, `stty`, `printf`, `export`) — csh/tcsh/fish bastions must use `exec` + `commandTemplate` instead.
 - Audit log files: `<dir>/<name>.jsonl`, append-only hash-chained JSON lines, rotated at 16 MiB / 10000 lines, survive restarts; verify with `2native-ssh-mcp audit-verify --file <path>`. The `recent=` window in `list-servers` comes from memory (last `commandLogSize`, failures filtered when `commandLogOnlySuccess`), not from the file tail.
 - MCP endpoint path: `/mcp`.

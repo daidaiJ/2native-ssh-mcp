@@ -133,6 +133,13 @@ Commands:
   uninstall   Remove Windows autostart
   audit-verify Verify a connection's tamper-evident audit log hash chain
               (--file <path>, or --config-file <path> for every connection)
+  import-ssh-config Preview or import hosts from ~/.ssh/config into a config file
+              (--ssh-config-file <path>, --config-file <path>, --host <pattern>,
+               --write, --conflict skip|overwrite|rename)
+  install-skill Install the embedded 2native-ssh-mcp skills into existing client
+              directories (--target claude|codex|agents|all, --status, --remove)
+  hostkey forget <host[:port]> Remove matching lines from known_hosts
+              (--known-hosts-file <path>, --config-file <path>)
   version     Print version
   help        Print this help
 
@@ -710,6 +717,8 @@ func normalizeConfig(raw any) (*SSHConfig, error) {
 		ApprovalMode:           str(m["approvalMode"]),
 		ApprovalPatterns:       StringSlice(m["approvalPatterns"]),
 		ApprovalExemptPatterns: StringSlice(m["approvalExemptPatterns"]),
+		HostKeyCheck:           str(m["hostKeyCheck"]),
+		KnownHostsFile:         expandEnvVars(str(m["knownHostsFile"])),
 	}
 
 	if v, ok := m["pty"]; ok {

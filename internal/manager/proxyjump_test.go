@@ -146,7 +146,7 @@ func serveHopSession(ch ssh.Channel, reqs <-chan *ssh.Request, execOut string) {
 			continue
 		}
 		_ = req.Reply(true, nil)
-		_, _ = ch.Write([]byte(execOut))
+		_, _ = ch.Write([]byte(fakeMarkerLine(fakeExecStdin(ch)) + execOut))
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		return
 	}

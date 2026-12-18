@@ -41,69 +41,99 @@ var (
 	kvKeywords = []string{"password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "api-key"}
 )
 
+var asciiFoldTable = func() [256]byte {
+	var t [256]byte
+	for b := 0; b < 256; b++ {
+		if b >= 'A' && b <= 'Z' {
+			t[b] = byte(b | 0x20)
+		} else {
+			t[b] = byte(b)
+		}
+	}
+	return t
+}()
+
+// anchorFirstMask is indexed by the raw byte (both ASCII cases are marked),
+// so hot scans avoid a fold conversion per input byte.
 var anchorFirstMask = func() [256]byte {
 	var t [256]byte
-	for _, a := range bearerAnchors {
-		t[asciiFold(a[0])] |= anchorBearer
-	}
-	for _, a := range pemAnchors {
-		t[asciiFold(a[0])] |= anchorPEM
-	}
-	for _, a := range kvAnchors {
-		t[asciiFold(a[0])] |= anchorKV
+	for b := 0; b < 256; b++ {
+		folded := asciiFoldTable[b]
+		for _, a := range bearerAnchors {
+			if a[0] == folded {
+				t[b] |= anchorBearer
+			}
+		}
+		for _, a := range pemAnchors {
+			if a[0] == folded {
+				t[b] |= anchorPEM
+			}
+		}
+		for _, a := range kvAnchors {
+			if a[0] == folded {
+				t[b] |= anchorKV
+			}
+		}
 	}
 	return t
 }()
 
-// kvByFirst groups the kv keywords by their folded first byte, so a candidate
-// position only compares against the 1-3 keywords it could actually start
-// instead of all eight.
+// kvByFirst groups the kv keywords by every raw first byte that folds to
+// their first letter, so a candidate position only compares against the 1-3
+// keywords it could actually start.
 var kvByFirst = func() [256][]string {
 	var t [256][]string
-	for _, kw := range kvKeywords {
-		f := asciiFold(kw[0])
-		t[f] = append(t[f], kw)
+	for b := 0; b < 256; b++ {
+		folded := asciiFoldTable[b]
+		for _, kw := range kvKeywords {
+			if kw[0] == folded {
+				t[b] = append(t[b], kw)
+			}
+		}
 	}
 	return t
 }()
 
-func asciiFold(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b | 0x20
+// kvSecondAllowed marks folded second bytes that can follow a kv keyword's
+// first byte; most candidate positions in ordinary output are rejected before
+// touching kvByFirst's keyword list.
+var kvSecondAllowed = func() [256]bool {
+	var t [256]bool
+	for _, kw := range kvKeywords {
+		t[asciiFoldTable[kw[1]]] = true
 	}
-	return b
-}
+	return t
+}()
 
-func asciiEqualFold(s, target string) bool {
-	if len(s) != len(target) {
+func hasASCIIPrefixFold(s string, at int, want string) bool {
+	if at < 0 || len(s)-at < len(want) {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if asciiFold(s[i]) != asciiFold(target[i]) {
+	for j := 0; j < len(want); j++ {
+		if asciiFoldTable[s[at+j]] != want[j] {
 			return false
 		}
 	}
 	return true
 }
 
-func asciiHasAnyFold(s string, i int, anchors []string) bool {
-	for _, a := range anchors {
-		if i+len(a) <= len(s) && asciiEqualFold(s[i:i+len(a)], a) {
-			return true
-		}
-	}
-	return false
-}
-
-// kvKeywordLen returns the length of the kv keyword starting at s (already
-// positioned on a candidate first byte), matching ASCII-case-insensitively in
-// kvKeywords alternation order; 0 when none matches.
-func kvKeywordLen(s string) int {
-	if s == "" {
+// kvKeywordLenAt returns the length of the kv keyword starting at s[at],
+// matching ASCII-case-insensitively in kvKeywords alternation order; 0 when
+// none matches.
+func kvKeywordLenAt(s string, at int) int {
+	if at >= len(s) {
 		return 0
 	}
-	for _, kw := range kvByFirst[asciiFold(s[0])] {
-		if len(s) >= len(kw) && asciiEqualFold(s[:len(kw)], kw) {
+	kws := kvByFirst[s[at]]
+	if len(kws) == 0 || at+1 >= len(s) || !kvSecondAllowed[asciiFoldTable[s[at+1]]] {
+		return 0
+	}
+	second := asciiFoldTable[s[at+1]]
+	for _, kw := range kws {
+		if len(s)-at < len(kw) || second != kw[1] {
+			continue
+		}
+		if hasASCIIPrefixFold(s, at+2, kw[2:]) {
 			return len(kw)
 		}
 	}
@@ -118,17 +148,17 @@ func kvKeywordLen(s string) int {
 func scanSecretAnchors(s string) int {
 	mask := 0
 	for i := 0; i < len(s); i++ {
-		m := anchorFirstMask[asciiFold(s[i])]
+		m := anchorFirstMask[s[i]] &^ byte(mask)
 		if m == 0 {
 			continue
 		}
-		if m&anchorBearer != 0 && mask&anchorBearer == 0 && asciiHasAnyFold(s, i, bearerAnchors) {
+		if m&anchorBearer != 0 && hasASCIIPrefixFold(s, i+1, "earer") {
 			mask |= anchorBearer
 		}
-		if m&anchorPEM != 0 && mask&anchorPEM == 0 && asciiHasAnyFold(s, i, pemAnchors) {
+		if m&anchorPEM != 0 && hasASCIIPrefixFold(s, i+1, "egin ") {
 			mask |= anchorPEM
 		}
-		if m&anchorKV != 0 && mask&anchorKV == 0 && kvKeywordLen(s[i:]) != 0 {
+		if m&anchorKV != 0 && kvKeywordLenAt(s, i) != 0 {
 			mask |= anchorKV
 		}
 		if mask == anchorAny {
@@ -187,11 +217,11 @@ func redactKV(s string) string {
 	var b strings.Builder
 	wrote := 0
 	for i := 0; i < len(s); {
-		if anchorFirstMask[asciiFold(s[i])]&anchorKV == 0 {
+		if anchorFirstMask[s[i]]&anchorKV == 0 {
 			i++
 			continue
 		}
-		klen := kvKeywordLen(s[i:])
+		klen := kvKeywordLenAt(s, i)
 		if klen == 0 {
 			i++
 			continue

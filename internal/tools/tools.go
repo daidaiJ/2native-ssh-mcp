@@ -64,6 +64,11 @@ func errorResult(err error) *mcp.CallToolResult {
 	for k, v := range te.Details {
 		payload[k] = v
 	}
+	if g := manager.BastionGuidance(te.Message); g != "" {
+		if _, ok := payload["bastionGuidance"]; !ok {
+			payload["bastionGuidance"] = g
+		}
+	}
 	text, _ := marshalResultJSON(payload)
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{mcp.NewTextContent(text)},
@@ -105,6 +110,11 @@ func errorResultFor(err error, res manager.CommandResult) *mcp.CallToolResult {
 		// about it: an interrupted call is not a command that did not run.
 		applyPartialFields(payload, res)
 	}
+	if _, ok := payload["bastionGuidance"]; !ok {
+		if g := manager.BastionGuidance(te.Message + "\n" + res.Stdout + "\n" + res.Stderr); g != "" {
+			payload["bastionGuidance"] = g
+		}
+	}
 	text, _ := marshalResultJSON(payload)
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{mcp.NewTextContent(text)},
@@ -118,6 +128,9 @@ func applyPartialFields(payload map[string]any, res manager.CommandResult) {
 	}
 	if res.Guidance != "" {
 		payload["guidance"] = res.Guidance
+	}
+	if res.BastionGuidance != "" {
+		payload["bastionGuidance"] = res.BastionGuidance
 	}
 	if res.NonUTF8 {
 		payload["nonUtf8"] = true

@@ -355,10 +355,23 @@ func (m *Manager) ReloadConfigs(configs map[string]*config.SSHConfig, globalResu
 	m.defaultName = tables.defaultName
 	m.commandLogs = plan.newLogs
 	m.globalResultFormat = globalResultFormat
+	m.configGen++
+	for _, name := range append(append([]string{}, plan.summary.Changed...), plan.summary.Added...) {
+		m.connGen[name]++
+	}
+	for _, name := range plan.summary.Removed {
+		m.connGen[name]++
+	}
 	m.mu.Unlock()
 
 	for _, log := range plan.retired {
 		log.Retire()
+	}
+	for _, name := range plan.summary.Changed {
+		m.cancelPendingDial(name)
+	}
+	for _, name := range plan.summary.Removed {
+		m.cancelPendingDial(name)
 	}
 	for _, name := range plan.summary.Removed {
 		m.disconnectKey(name)

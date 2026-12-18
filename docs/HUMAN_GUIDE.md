@@ -201,6 +201,7 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 - 配置写错（JSON 语法、非法正则、alias 冲突、`via` 非法、文件权限不合规等）会记录错误并继续使用旧配置；改对后保存即重试。
 - `$global.resultFormat` 等默认值随重载生效；`--http-addr`、`--http-token`、`$global.httpAddr`/`httpToken` 以及 `--state-dir` 需要重启 daemon 才能改变。
 - 同一连接的审计日志不会因重载重新打开（窗口/刷盘参数原地更新），避免写入中的待刷盘记录破坏哈希链。
+- 重载、删除或修改连接时会取消对应在飞的 SSH dial（可取消 context）；dial 完成写回前校验连接代际与配置表，被新配置取代的旧连接会关闭客户端并返回可重试错误。
 
 ## 工具说明
 
@@ -208,14 +209,16 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 
 | 参数 | 必填 | 说明 |
 |---|---|---|
-| `cmdString` | ✅ | 要执行的命令 |
-| `directory` | | 工作目录 |
+| `cmdString` | | 要执行的命令；argv 模式下是程序本身。`cmdString` 与 `scriptFile` 至少给一个 |
+| `args` | | argv 模式：每个参数由服务端逐字引用后交给程序，不经 shell 解析（空格/引号/`$`/反斜杠/`*` 原样送达）；与 `scriptFile` 互斥 |
+| `scriptFile` | | 本地脚本：读取后经 SFTP 暂存 `/tmp` 再执行（有 shebang 直接运行，否则用 `scriptInterpreter`，默认 `sh`）；与 `cmdString`/`args` 互斥 |
+| `directory` | | 工作目录（argv 模式下改工作目录的唯一手段） |
 | `connectionName` | | 连接名或 list-servers 中的别名 |
 | `timeout` | | 超时（毫秒），默认取连接的 `commandTimeoutMs`（120000）；超时后按远端 PID 杀掉进程组 |
 | `background` | | `true` 时命令转入后台会话立即返回 `sessionName`/`logPath`，用 `session read` 轮询（分钟级任务用它，别调大 timeout） |
 | `idempotencyKey` | | 仅后台模式：可选 1–128 字节幂等键；同键同命令/目录返回已有任务（`reused=true`），换命令报 `IDEMPOTENCY_CONFLICT`，已关闭报 `JOB_PURGED`；启动结果不确定时错误带 `submissionState:"unknown"`、会话/日志路径以及 `stage`/`admission`/`nextAction`，重试同键即可核对/接管 |
 
-`pty`、`keepAlive`/`keepAliveDuration` 等「配一次长期不变」的开关已下推到连接配置（见配置表）：它们不再出现在工具参数里。
+`pty`、`keepAlive`/`keepAliveDuration`、`lintMode`、`scriptCleanup` 等「配一次长期不变」的开关已下推到连接配置（见配置表）：它们不再出现在工具参数里。命令在 POSIX `sh` 下执行（内部包装脚本以 `sh -s` 下发，登录 Shell 是 fish/csh 也不影响）；依赖 bash/zsh 语法的命令请显式写 `bash -c '...'`。退出码 0 却未见合法启动标记时返回 `COMMAND_START_UNCONFIRMED`（`status: start_unconfirmed`、`executionState: unknown`、带 `guidance`），可据此先核对远端状态。
 
 ### file-transfer
 
@@ -238,6 +241,8 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 - 权限：覆盖已有文件保留其 mode；新建远端文件默认 `0600`；下载新文件保守 `0600`（远端可执行文件 `0755`）；上传/下载临时文件均以 `0600` 创建
 - 传输中源文件继续增长 → 自动补传尾部
 - 本地路径不在允许范围内（`localPathMode` 决定范围）→ `LOCAL_PATH_NOT_ALLOWED`，提示「not within the allowed local paths for this connection」；含 `..` 的路径逃逸单独报「Path traversal rejected」
+- SFTP 通道池与回退：并发传输按操作借用独立 SFTP 通道（底层 `*ssh.Client` 粒度有界池：在途打开上限 4、空闲上限 2、空闲 60 秒关闭）；复用到的空闲通道若损坏且操作幂等（读/列目录/下载）会在新通道重试一次，上传提交/`posix-rename`/续传写等副作用操作不自动重试。新通道被拒（如 `MaxSessions 1`）或池满时回退到已打开的基础 SFTP 客户端（上传退回顺序写），结果带 `fallbackShared: true`，日志可见。
+- 目录传输单次上限 **100000 个文件**（先规划任务数），超限直接失败并提示拆分目录或打包。keepalive 以宽限窗口内收到的任意服务器流量（数据、窗口更新）判活，慢链路或大传输中不误判。
 
 ### file-edit
 
@@ -260,8 +265,8 @@ Admin API（`/__admin/*`）不用这个 token，仍只限本机访问（loopback
 - `replace`：在已有文件中替换唯一一处 `oldText`，必须提供 `ifSha256`，结果非 UTF-8 或超过 256 KiB 直接拒绝。`write`/`replace` 都走同目录隐藏临时文件（先 chmod 0600 再写入）→ 校验临时文件 sha256 → 提交前重读目标状态（已有文件的哈希+mode，或新建时目标仍不存在）→ `posix-rename` 原子替换 → 校验最终哈希与 mode。目标变了返回 `FILE_CONFLICT`；rename 结果不确定返回 `REMOTE_STATE_UNKNOWN`（带 `changeId`/哈希，别盲目重试）。
 - 备份：已有文件的写入/替换会在本地状态目录（默认 `.ssh-mcp-state`，可用 `--state-dir` 或 `$global.stateDir` 改；目录 0700、文件 0600、7 天过期、数量/容量上限）提交前保存备份；新建文件没有备份文件。**备份可能包含明文密钥**，请按凭据同等保护状态目录。
 - `rollback`：已有文件只在远端仍匹配 `afterSha256`+mode 时恢复备份；`write` 新建的文件只在远端仍匹配 `afterSha256`+mode 时删除（结果带 `deleted: true`）。成功后重复 rollback 幂等，不匹配返回 `FILE_CONFLICT`。
-- `approvalMode: "ask-destructive"` 下 `write`/`replace`/`rollback` 会弹窗确认（展示路径 + 内容预览 / changeId），拒绝或超时不修改文件。
-- 审计记录包含 `remotePath`、`changeId`、`beforeSha256`、`afterSha256`、`mode`（不记录文件内容）。
+- `approvalMode: "ask-destructive"` 下 `write`/`replace`/`rollback`（以及新建文件）会弹窗确认：展示路径 + 3 行上下文 unified diff 预览（LCS 超过 250000 单元格退化为块级 diff 并标注不完整、6000 runes 截断、与输出共用脱敏入口）、新建文件展示全文、rollback 展示 changeId；拒绝或超时不修改文件。**文件编辑永不提供 `similar` 同类授权**。
+- 审计记录包含 `remotePath`、`changeId`、`beforeSha256`、`afterSha256`、`mode` 与 diff 统计 `diffSha256`/`diffAdded`/`diffRemoved`（不记录文件内容与 diff 正文）。
 
 ### list-servers
 
@@ -315,6 +320,10 @@ Commands:
   uninstall   卸载开机自启
   version     版本号
   help        帮助
+  audit-verify 校验审计哈希链（--file <path> 或 --config-file <path>）
+  import-ssh-config 预览或导入 ~/.ssh/config 主机到配置文件（--ssh-config-file, --config-file, --host, --write, --conflict skip|overwrite|rename）
+  install-skill 安装内嵌 Skill 到已存在的客户端目录（--target claude|codex|agents|all, --status, --remove）
+  hostkey forget <host[:port]> 显式删除 known_hosts 匹配行（--known-hosts-file / --config-file）
 
 Connection options:
   --config-file <path>             从 JSON 文件加载服务器配置
@@ -350,8 +359,8 @@ Server options:
 | `description` / `business` / `aliases` / `notes` | 空 | 给 list-servers 展示的元数据：用途、业务、别名、注意事项 |
 | `transportMode` | `exec` | `shell` 用于堡垒机/跳板机场景；**要求远端是 POSIX `sh` 兼容的交互式 shell**（依赖 `PS1`、`stty`、`printf`、`export`），csh/tcsh/fish 堡垒机请用 `exec` + `commandTemplate` |
 | `commandWhitelist` / `commandBlacklist` | 空 | 命令正则白/黑名单 |
-| `approvalMode` | `auto` | `ask-destructive`：execute-command 执行破坏性命令前弹 MCP elicitation 征询人类确认（拒绝则不执行）；客户端不支持弹窗时照常执行并在结果附提示（fail-open） |
-| `approvalPatterns` / `approvalExemptPatterns` | 空 | 用户追加"要问"的破坏性 regex / 用户豁免"不问"的 regex（优先级最高）；支持 `$global` 全局默认，连接级覆盖 |
+| `approvalMode` | `auto` | `ask-destructive`：execute-command（`medium` 及以上风险）与 file-edit 执行前弹 MCP elicitation 征询人类确认（拒绝则不执行）；分类以 Shell AST + 子命令语义为主，正则仅解析失败兜底；选项 `decision: once\|similar\|deny`（兼容旧 `confirm`），弹窗超时按拒绝；客户端不支持 elicitation 或传输失败才 fail-open（结果附提示） |
+| `approvalPatterns` / `approvalExemptPatterns` | 空 | 用户追加"要问"的 regex（把低风险抬为 `medium`，不降低已有更高风险）/ 用户豁免"不问"的 regex（最高优先级）；支持 `$global` 全局默认，连接级覆盖 |
 | `allowedLocalPaths` / `allowedRemotePaths` | 空 | 文件传输路径白名单 |
 | `localPathMode` | `cwd` | 本地路径限制：`cwd`（进程工作目录 + `allowedLocalPaths`）/ `list`（仅 `allowedLocalPaths`）/ `any`（不限制） |
 | `commandLogSize` | 20 | recent 展示窗口条数（0 关闭审计日志） |
@@ -365,9 +374,9 @@ Server options:
 | `historyFromLog` | false | 远程 `history` 输出过少（<10 条）时自动从 MCP 命令日志补充（尾部去重），机制见 [FEATURES](FEATURES.md#机制详解) |
 | `utf8Sanitize` | true | 输出不假设 UTF-8：无效序列转为 `\xNN` 字节转义并标记 `nonUtf8`；设 false 保留原始字节 |
 | `algorithms` | 空 | kex/cipher/serverHostKey/hmac 协商 |
-| `hostKeyCheck` | `accept-new` | 主机密钥校验：`accept-new`（未知记录后接受）/ `strict`（未知拒绝）/ `none`（不校验）；`known_hosts` 文件及其目录（如 `~/.ssh`）不存在时自动创建 |
+| `hostKeyCheck` | `accept-new` | 主机密钥校验：`accept-new`（未知记录后接受）/ `strict`（未知拒绝）/ `none`（不校验）；`known_hosts` 文件及其目录（如 `~/.ssh`）不存在时自动创建。JSON 连接对象里的 `hostKeyCheck`/`knownHostsFile` 均已生效（此前映射遗漏已修复） |
 | `knownHostsFile` | `~/.ssh/known_hosts` | 主机密钥校验用的 known_hosts 文件 |
-| `keepaliveIntervalMs` / `keepaliveCountMax` | 10000 / 3 | SSH 心跳 |
+| `keepaliveIntervalMs` / `keepaliveCountMax` | 10000 / 3 | SSH 心跳；宽限窗口内收到任意服务器流量（数据、窗口更新）即判活 |
 | `commandTimeoutMs` / `connectionTimeoutMs` / `sftpTimeoutMs` | 120000 / 30000 / 300000 | 各类超时（`commandTimeoutMs` 是前台命令超时；`sftpTimeoutMs` 为无进展超时，进度每刷新一次就重新计时） |
 | `maxOutputBytes` | 10485760 | 单命令 stdout+stderr 合计输出上限，0 为不限；命中时结果标 `truncated`/`clippedBytes`，并明确告知输出不完整 |
 | `outputCompressLight` / `outputCompressThreshold` | true / 4096 | 大输出头尾压缩与阈值；压缩后的正文会标注省略行数、说明内容不完整 |
@@ -427,13 +436,14 @@ Server options:
 
 ## 审计日志（防篡改命令记录，哈希链）
 
-审计日志默认开启（`"commandLogSize": 0` 关闭）。每个连接的执行记录以**追加写入**的 JSON 行保存在 `<commandLogDir>/<连接名>.jsonl`（Unix 文件权限 0600），每行带前一行记录的 SHA-256（`prevHash`），形成**哈希链**：事后改动任何一行，校验都会在该行失败。**不记录命令输出**，只记录谁在何时执行了什么、结果如何：
+审计日志默认开启（`"commandLogSize": 0` 关闭）。每个连接的执行记录以**追加写入**的 JSON 行保存在 `<commandLogDir>/<连接名>.jsonl`（Unix 审计目录权限 `0700`、文件 `0600`），每行带前一行记录的 SHA-256（`prevHash`），形成**哈希链**：事后改动任何一行，校验都会在该行失败。**不记录命令输出与文件 diff 正文**，只记录谁在何时执行了什么、结果如何：
 
 ```json
 {"v":1,"type":"command","ts":"2026-08-22T02:00:00.123Z","connection":"prod","tool":"execute-command","command":"ls -la /tmp","approval":"auto","exitCode":0,"success":true,"prevHash":"000...000","hash":"e3b0..."}
 ```
 
-- 记录范围：`execute-command`（成功/失败/超时/被杀，审批拒绝也记 `approval=declined`）、`file-transfer`（每次调用一条摘要，只含远端路径）、命名会话 `session` open/close
+- 记录范围：`execute-command`（成功/失败/超时/被杀，审批拒绝也记 `approval=declined`）、`file-transfer`（每次调用一条摘要，只含远端路径）、命名会话 `session` open/close、file-edit 变更
+- 新增可选字段（仅非空/非零时写入 canonical JSON）：`risk` / `category` / `decider` / `approval` / `durationMs` / `outputBytes`，file-edit 另有 `diffSha256` / `diffAdded` / `diffRemoved`（不记 diff 正文）。canonical JSON 改为固定字段顺序的手写编码，差分测试保证与旧 `map+encoding/json` 输出逐字节一致，**旧哈希链继续可校验**
 - 落盘策略 `commandLogFlushMs`（毫秒，全局 CLI `--command-log-flush-ms`）：默认 5000 = 记录先进缓冲，按 5 秒 / 32 条 / 256 KiB 先到批量落盘，优雅退出会补写（硬崩溃最多丢最后 ≤5 秒）；`0` = 写穿，每条命令的结果返回前记录已在磁盘上（最严格，单条约 13µs，批量约 8µs，量级可忽略）。分级加固建议见 [SECURITY.md](../SECURITY.md#加固分级)
 - **失败记录始终落盘**（内审需要失败痕迹）；`commandLogOnlySuccess: true` 只影响 `list-servers` 里 `recent=` 展示窗口（仍只展示成功命令）
 - `commandLogSize` 只决定内存展示窗口（默认 20 条）和重启后加载的窗口，**不再裁剪磁盘文件**——文件按 16 MiB 或 10000 行先到为准滚动为 `<连接名>.jsonl.<UTC时间戳>`，新文件以 `chain-start` 记录衔接旧文件尾哈希，跨文件链不断
@@ -441,13 +451,38 @@ Server options:
 - 升级兼容：启动时发现旧版 `<连接名>.log` 会自动改名为 `<连接名>.log.legacy` 并开新链（stderr 提示一次），旧行不会混入新链
 - 全局默认：`--command-log-size <n>` / `--command-log-dir <dir>`；单连接覆盖：`commandLogSize` / `commandLogDir` / `commandLogOnlySuccess`
 
+## 辅助 CLI 用法
+
+```bash
+# 预览 ~/.ssh/config 里的主机，确认后再写入配置文件（先备份、原子替换、0600）
+2native-ssh-mcp import-ssh-config --ssh-config-file ~/.ssh/config --config-file config.json --host 'prod-*'
+2native-ssh-mcp import-ssh-config --config-file config.json --host 'prod-*' --write --conflict skip
+
+# 安装/刷新内嵌 Skill（只处理已存在的客户端目录；--status 查看，--remove 卸载）
+2native-ssh-mcp install-skill --target all --status
+2native-ssh-mcp install-skill --target all
+
+# 服务端换钥后删除 known_hosts 里的旧行
+2native-ssh-mcp hostkey forget example.com:2222 --config-file config.json
+
+# 校验审计哈希链
+2native-ssh-mcp audit-verify --file .ssh-mcp-logs/prod.jsonl
+2native-ssh-mcp audit-verify --config-file config.json
+```
+
+- `import-ssh-config`：默认只预览；`--write` 前校验目标 JSON、保留 `$global` 与未涉及连接/未知字段、先备份再原子替换（`0600`）；`IdentityFile` 只取第一个存在且可读的文件，多跳 `ProxyJump` 逐跳解析为已有或本次导入的连接并建立 `via` 链；不导入密码、`ProxyCommand`、`LocalCommand` 等可执行指令，未知指令列在预览里。
+- `install-skill`：两个 Skill 内嵌于二进制；只写入已存在的客户端根目录（不创建 `~/.claude` 等）；逐级 `Lstat` 拒绝 symlink；已有文件按 `<!-- managed-by: 2native-ssh-mcp skill=... -->` 判断归属，内容不同标 `stale` 自动刷新，无标记同名文件报 `conflict` 不覆盖；写入用同目录临时文件 + rename。
+- `hostkey forget`：显式删除 `known_hosts` 匹配行（`--config-file` 可按连接名/别名解析主机端口与 `knownHostsFile`）；服务端绝不自动改写已有密钥。
+- `audit-verify`：退出码 2 表示断链或旧格式日志；退出码 1 为程序错误。
+
 ## 安全
 
 - 启动时检查 `--config-file` 权限（Unix：`chmod 600` 文件 / `chmod 700` 目录；Windows：限制 ACL 修改权限），可用 `--allow-insecure-config-perms` 或配置文件内 `$global.allowInsecureConfigPerms: true` 跳过（不推荐，仅开发用）
 - 输出脱敏默认关闭（`redactSecrets: true` 按连接开启）：Bearer token、PEM 私钥块、`password=`/`token=` 等；开启后落盘的 spill 文件也是脱敏后的内容
 - 超时或输出超限时按远端 PID 向进程组发送 SIGTERM/SIGKILL（exec；channel Signal 仅作补充）或 Ctrl-C（shell/会话）
 - MCP 工具标注 `readOnlyHint` / `destructiveHint`，客户端可据此限制危险操作
-- 可选的破坏性命令审批闸门：`approvalMode: "ask-destructive"`（按连接或 `$global`），内置分类器判定 rm/重启/格式化等破坏性命令，执行前经 MCP elicitation 弹窗征询；`approvalPatterns` 追加你认为危险的、`approvalExemptPatterns` 豁免你认为安全的——灰色地带完全由用户决定，没有不可覆盖的内置黑名单
+- 可选的破坏性命令审批闸门：`approvalMode: "ask-destructive"`（按连接或 `$global`），分类以 Shell AST + 子命令语义为主（解析失败才回退正则），风险 `readonly/low/medium/high/critical/unknown`，`medium` 及以上在 execute-command 与 file-edit 执行前经 MCP elicitation 弹窗征询（file-edit 展示脱敏的 3 行上下文 diff）；`similar` 同类授权仅对 `medium` 且 scope 合法的命令开放、内存保存、断连/热重载/重连失效，文件编辑永不提供；弹窗超时按拒绝，只有客户端未声明 elicitation 或传输失败才 fail-open；`approvalPatterns` 追加你认为危险的（把低风险抬为 medium）、`approvalExemptPatterns` 豁免你认为安全的（优先级最高）——灰色地带完全由用户决定
+- 主机密钥不匹配错误带收到/期望密钥类型与 SHA-256 指纹、`known_hosts` 文件与行号、`nextAction`；用 `hostkey forget` 显式清理旧行
 
 详见 [SECURITY.md](../SECURITY.md)。
 

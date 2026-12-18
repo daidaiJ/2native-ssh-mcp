@@ -58,7 +58,8 @@ func TestParseArgsConfigFile(t *testing.T) {
 	content := `{
 		"dev": {"host": "10.0.0.1", "port": 22, "username": "root", "password": "x",
 		         "commandLogSize": 20, "commandLogOnlySuccess": true, "sftpConcurrency": 8},
-		"prod": {"host": "10.0.0.2", "port": "2222", "user": "deploy", "privateKey": "~/keys/id_rsa"}
+		"prod": {"host": "10.0.0.2", "port": "2222", "user": "deploy", "privateKey": "~/keys/id_rsa",
+		         "hostKeyCheck": "strict", "knownHostsFile": "~/kh/known_hosts"}
 	}`
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -81,6 +82,9 @@ func TestParseArgsConfigFile(t *testing.T) {
 	}
 	if prod.PrivateKey == "~/keys/id_rsa" {
 		t.Fatal("privateKey should be home-expanded")
+	}
+	if prod.HostKeyCheck != "strict" || prod.KnownHostsFile == "~/kh/known_hosts" {
+		t.Fatalf("host key config fields not mapped: check=%q knownHostsFile=%q", prod.HostKeyCheck, prod.KnownHostsFile)
 	}
 }
 

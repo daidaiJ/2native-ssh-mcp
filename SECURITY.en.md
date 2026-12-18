@@ -11,18 +11,18 @@
 **What this server does:**
 
 - Keeps SSH credentials in local config / env / agent — never in MCP tool arguments exposed to the model
-- Validates commands against per-connection whitelist/blacklist regexes
-- Gates destructive commands behind human approval via MCP elicitation (`approvalMode: "ask-destructive"`, off by default)
+- Validates commands against per-connection whitelist/blacklist rules
+- Gates destructive commands behind human approval via MCP elicitation (`approvalMode: "ask-destructive"`, off by default): classification is primarily a Shell AST with subcommand semantics (`sudo/env/xargs/sh -c` and similar structural expansion, pipelines, redirections, command substitutions), with regex rules only as a parse-failure fallback; supports `similar` grants, file-edit diff previews and audit metadata
 - Restricts file-transfer paths via `allowedLocalPaths` / `allowedRemotePaths` (local scope per connection: `localPathMode` — `cwd` default, `list`, or `any`)
 - Redacts common secret patterns (Bearer tokens, PEM blocks, `password=`/`token=` lines) from command output before returning to the client
 - Checks config file permissions at startup (Unix: mode `0600` file / `0700` dir; Windows: ACL modify access)
-- Verifies SSH host keys against `known_hosts` by default (`accept-new`), rejecting changed keys
+- Verifies SSH host keys against `known_hosts` by default (`accept-new`), rejecting changed keys; errors carry received/expected fingerprints, file and line, and `nextAction`
 - Sends SIGTERM/SIGKILL (exec mode) or Ctrl-C (shell mode) when commands time out or exceed output limits
 - Exposes MCP tool hints (`readOnlyHint`, `destructiveHint`) so clients can gate dangerous tools
 
 **What this server does not do:**
 
-- Guarantee that the approval classifier catches every destructive command — classification is best-effort, and the gate **fails open** when the client cannot prompt (see below)
+- Guarantee that the approval classifier catches every destructive command — classification is best-effort; the gate **fails open** only when the client declared no elicitation support or the transport failed, while a prompt timeout counts as deny (see below)
 - A full command-tier policy engine (read-only/safe/destructive/privileged × roles × host groups)
 - Guarantee that redaction catches every secret format
 
@@ -36,7 +36,9 @@ Host keys are verified against an OpenSSH `known_hosts` file (default `~/.ssh/kn
 | `strict` | Unknown hosts are rejected (`SSH_HOST_KEY_UNKNOWN`); changed keys are rejected |
 | `none` | No verification (MITM risk) — only for dynamic-IP / frequently-rekeyed lab machines |
 
-The default changed from "accept any key" to `accept-new` deliberately: first contact is trusted (TOFU), afterwards the key is pinned. If a server legitimately rekeys, remove its line from `known_hosts` (or set `hostKeyCheck: none` for that connection).
+The default changed from "accept any key" to `accept-new` deliberately: first contact is trusted (TOFU), afterwards the key is pinned. If a server legitimately rekeys, remove its line explicitly with `2native-ssh-mcp hostkey forget <host[:port]> [--known-hosts-file <path>] [--config-file <path>]` (`--config-file` resolves host/port and `knownHostsFile` from a connection name/alias), or set `hostKeyCheck: "none"` for that connection.
+
+Host key mismatch errors carry the received/expected key type and SHA-256 fingerprint, the `known_hosts` file and line number, and `nextAction`; unknown hosts under `strict` also carry the received fingerprint. The server **never** rewrites existing keys on its own. Object-format JSON config fields `hostKeyCheck` / `knownHostsFile` are equivalent to the top-level fields (a mapping omission that silently ignored them has been fixed).
 
 ## Recommendations
 
@@ -51,17 +53,23 @@ The default changed from "accept any key" to `accept-new` deliberately: first co
 
 ## Approval gate (destructive commands)
 
-Opt-in per connection (`approvalMode`): `auto` (default — nothing changes) or `ask-destructive` — before `execute-command` runs a command classified as destructive, the server sends an MCP **elicitation** to the client and waits for the human to accept. Decline or cancel means the command is not executed; the agent is told the user refused. `$global.approvalMode` sets the default; a connection-level value overrides it.
+Opt-in per connection (`approvalMode`): `auto` (default — nothing changes) or `ask-destructive` — before `execute-command` runs a command classified as `medium` risk or above, the server sends an MCP **elicitation** to the client and waits for the human to accept; `file-edit` write/replace/create calls pass the same gate and show a diff. Decline or cancel means the command is not executed; the agent is told the user refused. `$global.approvalMode` sets the default; a connection-level value overrides it.
 
-**What counts as destructive** — three layers, in order:
+**Risk tiers and classification.** The classifier parses the Shell AST with `mvdan.cc/sh/v3/syntax`, expanding each subcommand (`sudo/env/nohup/setsid/nice/stdbuf/time/exec/timeout/command/xargs/eval/sh -c/su -c`), pipelines, redirections and command substitutions, and grades it `readonly < low < medium < high < critical < unknown` with `category/reason/scope`. Dynamic commands (variable concatenation etc.) and uncovered syntax go straight to `unknown`. The legacy regex rules run **only when parsing fails**; regexes are not the primary path. `medium` and above count as destructive (`IsDestructive`), and only those trigger a prompt.
+
+**Precedence and user rules**:
 
 1. `approvalExemptPatterns` (user regexes): a match **never** prompts, even if the built-in classifier flags the command. Exemptions win over everything — the operator owns that trade.
-2. Built-in classifier: invocations like `rm`, `reboot`, `mkfs`, `dd`-to-device, `systemctl stop/restart`, `kill`/`pkill`, recursive `chmod`/`chown`, plus patterns (fork bomb, `iptables -F`, redirects over disks or `/etc/passwd` / `authorized_keys`, `git push --force`, `DROP TABLE`…).
-3. `approvalPatterns` (user regexes): a match prompts, extending the built-in set with what is dangerous *on your box* (`terraform destroy`, `systemctl restart postgres`, …).
+2. Built-in classifier: invocations like `rm`, `reboot`, `mkfs`, `dd`-to-device, `systemctl stop/restart`, `kill`/`pkill`, recursive `chmod`/`chown`, plus patterns such as redirects over disks or `/etc/passwd` / `authorized_keys`, `git push --force`, `DROP TABLE`… .
+3. `approvalPatterns` (user regexes): a match raises a **low** risk result to `medium` (similar-eligible) and never lowers an already higher risk; it extends the built-in set with what is dangerous *on your box* (`terraform destroy`, `systemctl restart postgres`, …).
+
+**Prompt content and options**: shows the connection name and `host:port`, the readable equivalent command, and risk/category/reason. File edits show a unified diff with 3 lines of context (above 250000 LCS cells it degrades to a block diff and says it is incomplete; truncated at 6000 runes; shares the `redactSecrets` path), new files show their full text. Options are `decision: once|similar|deny` (the old `confirm: true/false` is accepted).
+
+**Similar grants**: offered only when `Risk==medium && Similar`, the scope is valid (non-root, wildcard-free), and an MCP session exists; the key is "connection + MCP session + configGen + connGen + category + scope", held in memory, never persisted, and invalidated on disconnect, config hot reload or reconnect. A hit adds `approval: accepted-similar` to the result and the audit records `decider=user`. **File edits never offer `similar`**.
+
+**Timeouts and fail-open.** When the client does not support elicitation or the transport fails, the command still runs (fail-open) and the result carries an advisory note telling the agent to ask the user before destructive actions on that connection; when the client declared support but the prompt times out, the call counts as **denied**. A client capability gap must not lock the operator out; `list-servers` reports each connection's `approvalMode` and whether the current client can prompt, so the agent knows before running anything.
 
 **Gray areas are yours to decide.** The built-in classifier is a starter set, deliberately conservative in what it flags and deliberately free of un-overridable deny rules: anything it gets wrong on a given host can be exempted or extended per connection. The hard controls remain the ones you configure — `commandWhitelist` / `commandBlacklist` and path restrictions. The gate only changes *whether the human is asked first*; it never silently rewrites or blocks anything in `auto` mode.
-
-**Fail-open by design.** If the client did not declare elicitation support (or the request fails), the command still runs and the result carries an advisory note telling the agent to ask the user before destructive actions on that connection. A client capability gap must not lock the operator out; `list-servers` reports each connection's `approvalMode` and whether the current client can prompt, so the agent knows before running anything.
 
 ## Tool annotations
 
@@ -82,6 +90,8 @@ Redaction is **opt-in** (connection config `"redactSecrets": true`; default off 
 - PEM blocks (`-----BEGIN … PRIVATE KEY-----`)
 - Lines matching `password=` / `token=` / `secret=` / `api_key=` (case-insensitive)
 
+The file-edit diff preview in the approval prompt reuses the same redaction path; the audit records only diff statistics, never the body.
+
 Redaction is best-effort. Do not rely on it as the only control for highly sensitive environments: with redaction off, spilled files and MCP results contain raw output (spill files are mode 0600 in the process working directory).
 
 ## Config file permissions
@@ -93,11 +103,16 @@ On startup, when `--config-file` is set, the server verifies:
 
 Pass `--allow-insecure-config-perms` only for local development; the same override can be declared inside the config file itself (object format) via `"$global": {"allowInsecureConfigPerms": true}`. The check runs after the file is parsed, so a config that disables it is loaded as a deliberate user choice.
 
+### Helper CLI write safety
+
+- `install-skill [--target ...]`: only existing client roots are touched (no `~/.claude` creation); every path component is `Lstat`-checked against symlinks; existing files are classified by the `<!-- managed-by: 2native-ssh-mcp skill=... -->` marker — different content is `stale` and refreshed, an unmarked same-name file is a `conflict` and never overwritten; writes go through a temp file in the same directory plus rename.
+- `import-ssh-config --write`: validates the target JSON first, keeps `$global` and untouched connections/unknown fields, backs up and atomically replaces the file (`0600`); never imports passwords, `ProxyCommand`, `LocalCommand` or other executable directives.
+
 ## Audit log (tamper-evident command history)
 
-Every connection keeps an append-only JSONL audit log at `<commandLogDir>/<connection>.jsonl` (Unix mode 0600). Each line records the connection, tool (`execute-command` / `file-transfer` / `session`), command or transfer summary, approval outcome, exit code and success flag — **never command output** (output may contain secrets; redaction is not the audit's job).
+Every connection keeps an append-only JSONL audit log at `<commandLogDir>/<connection>.jsonl` (Unix directory `0700`, files `0600`). Each line records the connection, tool (`execute-command` / `file-transfer` / `session`), command or transfer summary, approval outcome, exit code and success flag — **never command output** (output may contain secrets; redaction is not the audit's job). Optional fields record risk metadata: `risk` / `category` / `decider` / `approval` / `durationMs` / `outputBytes`, plus `diffSha256` / `diffAdded` / `diffRemoved` for file edits (**no diff body**); empty/zero fields are omitted from the canonical JSON and existing records keep their original shape.
 
-Each line carries `prevHash` — the SHA-256 of the previous line's canonical JSON — forming a hash chain anchored at 64 zeros. Records are written through a small buffer so the audit costs microseconds per command, not file-system round trips; the flush policy is user-configurable (see [Hardening levels](#hardening-levels)). Any later modification of a line (command text, exit code, deletion) breaks the chain and is pinpointed by:
+Each line carries `prevHash` — the SHA-256 of the previous line's canonical JSON — forming a hash chain anchored at 64 zeros. The canonical JSON is now a hand-written encoder with fixed field order; a differential test proves byte-for-byte equality with the old `map+encoding/json` output, so **existing hash chains keep verifying**. Records are written through a small buffer so the audit costs microseconds per command, not file-system round trips; the flush policy is user-configurable (see [Hardening levels](#hardening-levels)). Any later modification of a line (command text, exit code, deletion) breaks the chain and is pinpointed by:
 
 ```
 2native-ssh-mcp audit-verify --file .ssh-mcp-logs/prod.jsonl
@@ -140,7 +155,7 @@ Pick a level per deployment; every knob is per connection unless noted. Levels a
 
 **Level 2 — Strict (internal audit / evidence-grade)**
 
-- Dedicated `commandLogDir` on a directory whose ACL allows only the service account (Unix: `0700` dir, the log itself is written `0600`) — separate from agent-readable workspaces, so records outlive and outrank agent tampering.
+- Dedicated `commandLogDir` on a directory whose ACL allows only the service account (Unix: the audit directory is enforced `0700`, the log itself is written `0600`) — separate from agent-readable workspaces, so records outlive and outrank agent tampering.
 - Scheduled verification: run `2native-ssh-mcp audit-verify --config-file config.json` from a cron job / scheduled task and alert on exit code 2. A chain nobody checks is only half a control.
 - Archive rotated `*.jsonl.<utc>` files off the host after each rotation window; the hash chain makes later tampering with archives detectable, so archives can be compared against each other.
 - HTTP transport only with `--http-token` on a loopback bind; prefer stdio where possible.

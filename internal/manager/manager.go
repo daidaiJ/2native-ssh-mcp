@@ -29,6 +29,7 @@ const DefaultKeepAliveDuration = 10 * time.Minute
 const (
 	CodeCommandValidationFailed = "COMMAND_VALIDATION_FAILED"
 	CodeCommandLintFailed       = "COMMAND_LINT_FAILED"
+	CodeCommandStartUnconfirmed = "COMMAND_START_UNCONFIRMED"
 	CodeCommandExecutionError   = "COMMAND_EXECUTION_ERROR"
 	CodeOutputLimitExceeded     = "OUTPUT_LIMIT_EXCEEDED"
 	CodeCommandTimeout          = "COMMAND_TIMEOUT"
@@ -53,6 +54,9 @@ const (
 	CodeFileTooLarge            = "FILE_TOO_LARGE"
 	CodeFileNotUTF8             = "FILE_NOT_UTF8"
 	CodeUnknownError            = "UNKNOWN_ERROR"
+	// CodeApprovalPrefix prefixes the synthetic error code recorded when the
+	// approval gate refuses a file edit (APPROVAL_DECLINED / APPROVAL_TIMEOUT).
+	CodeApprovalPrefix = "APPROVAL_"
 )
 
 // ToolError is a structured error surfaced to the MCP client.
@@ -140,8 +144,9 @@ type ServerInfo struct {
 }
 
 type connectState struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	err    error
+	cancel context.CancelFunc
 }
 
 // Manager holds all SSH connections and their configuration.
@@ -171,6 +176,10 @@ type Manager struct {
 	// sftpPool caches open SFTP clients per connection (key, plus a "#cw"
 	// suffix for the concurrent-writes client) with an idle TTL.
 	sftpPool    map[string]*sftpPoolEntry
+	sftpOpPools map[string]*sftpOpPool
+	// traffic holds the inbound-traffic observer wrapping each live
+	// connection's raw net.Conn, used by keepalive liveness checks.
+	traffic     map[string]*trafficConn
 	defaultName string
 	// reloadMu serializes configuration reloads so two watcher callbacks
 	// cannot interleave their validation and swap.
@@ -195,6 +204,11 @@ type Manager struct {
 	fileMu         sync.Mutex
 	fileEdits      map[string]*fileEditRecord
 	fileMemBackups map[string][]byte
+	// configGen increments on every reload; connGen increments whenever a
+	// connection is disconnected or its configuration entry changes. Approval
+	// similar grants bind to both so stale grants cannot survive either.
+	configGen uint64
+	connGen   map[string]uint64
 }
 
 // Option configures a Manager at construction.
@@ -234,9 +248,12 @@ func New(configs map[string]*config.SSHConfig, defaultLogDir string, opts ...Opt
 		inFlight:       map[string]int{},
 		unhealthy:      map[string]bool{},
 		sftpPool:       map[string]*sftpPoolEntry{},
+		sftpOpPools:    map[string]*sftpOpPool{},
+		traffic:        map[string]*trafficConn{},
 		bgJobs:         map[string]*bgJobRecord{},
 		fileEdits:      map[string]*fileEditRecord{},
 		fileMemBackups: map[string][]byte{},
+		connGen:        map[string]uint64{},
 	}
 
 	m.defaultLogDir = defaultLogDir
@@ -419,60 +436,104 @@ func (m *Manager) Connect(ctx context.Context, name string) error {
 	if m.hasUsableConnection(key) {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	m.mu.Lock()
 	if p, ok := m.pending[key]; ok {
 		m.mu.Unlock()
-		<-p.done
-		return p.err
+		select {
+		case <-p.done:
+			return p.err
+		case <-ctx.Done():
+			return ctxToolError(ctx, CodeOperationTimeout, "SSH connection cancelled")
+		}
 	}
 	st := &connectState{done: make(chan struct{})}
+	dialCtx, cancel := context.WithCancel(ctx)
+	st.cancel = cancel
 	m.pending[key] = st
+	gen := m.connGen[key]
 	m.mu.Unlock()
 
+	var retErr error
 	defer func() {
+		cancel()
 		m.mu.Lock()
-		delete(m.pending, key)
+		if m.pending[key] == st {
+			delete(m.pending, key)
+		}
+		st.err = retErr
+		close(st.done)
 		m.mu.Unlock()
 	}()
 
 	cfg, err := m.getConfig(key)
 	if err != nil {
-		st.err = err
-		close(st.done)
 		return err
 	}
-
-	client, err := m.dial(ctx, key, cfg)
+	client, tracker, err := m.dial(dialCtx, key, cfg)
 	if err != nil {
-		st.err = err
-		close(st.done)
 		return err
 	}
-
+	if m.connectStale(key, gen) {
+		client.Close()
+		return newToolError(CodeSSHConnectionFailed,
+			fmt.Sprintf("SSH connection [%s] was superseded by a configuration change during dial; retry", key), true)
+	}
 	if cfg.TransportMode == "shell" {
 		if err := m.initShell(key, client, cfg); err != nil {
 			client.Close()
-			st.err = err
-			close(st.done)
 			return err
 		}
 	}
 
 	m.mu.Lock()
+	if m.connGen[key] != gen || m.configs[key] == nil || m.pending[key] != st {
+		sh := m.shells[key]
+		delete(m.shells, key)
+		m.mu.Unlock()
+		client.Close()
+		if sh != nil {
+			sh.close()
+		}
+		return newToolError(CodeSSHConnectionFailed,
+			fmt.Sprintf("SSH connection [%s] was superseded by a configuration change during connect; retry", key), true)
+	}
 	m.clients[key] = client
 	m.connected[key] = true
+	m.traffic[key] = tracker
 	m.mu.Unlock()
 
-	m.startHeartbeat(key, client, cfg)
+	m.startHeartbeat(key, client, cfg, tracker)
 	m.Touch(key, DefaultKeepAliveDuration)
 	m.scheduleStatus(key)
 	m.scheduleCapabilityProbe(key)
 
-	st.err = nil
-	close(st.done)
 	logger.Info("Successfully connected to SSH server [%s] %s:%d", key, cfg.Host, cfg.Port)
 	return nil
+}
+
+// connectStale reports whether the connection generation or config table
+// changed while a dial was in flight. A removed/changed connection must not
+// be written back into the live table after the reload already returned.
+func (m *Manager) connectStale(key string, gen uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.connGen[key] != gen || m.configs[key] == nil
+}
+
+// cancelPendingDial cancels the in-flight dial for key, if any. Called by
+// Disconnect and hot reload so a removed or reconfigured connection stops
+// dialing instead of succeeding later against the old config.
+func (m *Manager) cancelPendingDial(key string) {
+	m.mu.Lock()
+	st := m.pending[key]
+	m.mu.Unlock()
+	if st != nil && st.cancel != nil {
+		st.cancel()
+	}
 }
 
 // EnsureConnected returns a usable client, connecting if necessary. The
@@ -581,14 +642,37 @@ func (m *Manager) Disconnect(name string) {
 	m.disconnectKey(m.resolveName(name))
 }
 
+// ConfigGeneration returns the current configuration generation. It advances
+// on every hot reload; approval grants carry it so reloads invalidate them.
+func (m *Manager) ConfigGeneration() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configGen
+}
+
+// ConnectionGeneration returns the disconnection/change generation for a
+// connection (resolving aliases). It advances when the connection is closed
+// or its config entry changes, invalidating session-similar approval grants.
+func (m *Manager) ConnectionGeneration(name string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.connGen[m.resolveNameLocked(name)]
+}
+
 // disconnectKey closes the connection for a canonical connection key. It is
 // separate from Disconnect so hot reload can tear down a removed connection
 // whose old name now happens to be an alias of another connection.
 func (m *Manager) disconnectKey(key string) {
 	m.mu.Lock()
+	m.connGen[key]++
+	var pendingCancel context.CancelFunc
+	if st := m.pending[key]; st != nil {
+		pendingCancel = st.cancel
+	}
 	client := m.clients[key]
 	delete(m.clients, key)
 	delete(m.connected, key)
+	delete(m.traffic, key)
 	// The probe result describes this connection; a later reconnect re-probes.
 	delete(m.capabilities, key)
 	if t, ok := m.idleTimers[key]; ok {
@@ -612,7 +696,20 @@ func (m *Manager) disconnectKey(key string) {
 			pooled = append(pooled, e)
 		}
 	}
+	var opPools []*sftpOpPool
+	for k, p := range m.sftpOpPools {
+		if k == key || strings.HasPrefix(k, key+"#") {
+			delete(m.sftpOpPools, k)
+			opPools = append(opPools, p)
+		}
+	}
 	m.mu.Unlock()
+	if pendingCancel != nil {
+		pendingCancel()
+	}
+	for _, p := range opPools {
+		p.closeAll()
+	}
 	m.closeSessionsForConnection(key)
 	for _, e := range pooled {
 		_ = e.client.Close()
@@ -772,7 +869,7 @@ func (m *Manager) RecordAudit(name string, r AuditRecord) {
 // RecordRejectedCommand records a command that the approval gate refused
 // before it reached the remote host (approval=declined/timeout). Disk only:
 // the recent-commands window keeps showing what actually ran.
-func (m *Manager) RecordRejectedCommand(sessionName, connectionName, command, approval string) {
+func (m *Manager) RecordRejectedCommand(sessionName, connectionName, command, approval, risk, category, decider string) {
 	key := ""
 	if sessionName != "" {
 		m.mu.Lock()
@@ -791,6 +888,9 @@ func (m *Manager) RecordRejectedCommand(sessionName, connectionName, command, ap
 		Tool:     "execute-command",
 		Command:  command,
 		Approval: approval,
+		Risk:     risk,
+		Category: category,
+		Decider:  decider,
 		Success:  false,
 	}, false)
 }
@@ -808,29 +908,60 @@ func (m *Manager) RecordFileTransfer(connectionName, action, remotePath string, 
 	}, false)
 }
 
+// FileEditAudit carries the optional metadata of one file-edit audit record.
+// Content is never included; hashes, diff statistics, risk and duration let
+// a reviewer correlate the audit record with the local backup.
+type FileEditAudit struct {
+	Action       string
+	RemotePath   string
+	ChangeID     string
+	BeforeSha256 string
+	AfterSha256  string
+	Mode         string
+	Approval     string
+	Risk         string
+	Category     string
+	Decider      string
+	DurationMs   int64
+	DiffSha256   string
+	DiffAdded    int
+	DiffRemoved  int
+	ExitCode     int
+	Success      bool
+	ErrorCode    string
+}
+
 // RecordFileEdit records one file-edit read/write/replace/rollback call.
-// Content is never included; hashes, mode, path and changeId let a reviewer
-// correlate the audit record with the local backup.
-func (m *Manager) RecordFileEdit(connectionName, action, remotePath, changeID, beforeHash, afterHash, mode, approval string, exitCode int, success bool, errorCode string) {
+func (m *Manager) RecordFileEdit(connectionName string, e FileEditAudit) {
 	key := m.resolveName(connectionName)
 	if key == "" {
 		return
 	}
-	if approval == "" {
-		approval = ApprovalNone
+	if e.Approval == "" {
+		e.Approval = ApprovalNone
+	}
+	if e.Decider == "" {
+		e.Decider = deciderForApproval(e.Approval)
 	}
 	m.recordAudit(key, AuditRecord{
 		Tool:         "file-edit",
-		Command:      action + " " + remotePath,
-		Approval:     approval,
-		ExitCode:     exitCode,
-		Success:      success,
-		ErrorCode:    errorCode,
-		RemotePath:   remotePath,
-		ChangeID:     changeID,
-		BeforeSha256: beforeHash,
-		AfterSha256:  afterHash,
-		Mode:         mode,
+		Command:      e.Action + " " + e.RemotePath,
+		Approval:     e.Approval,
+		Risk:         e.Risk,
+		Category:     e.Category,
+		Decider:      e.Decider,
+		DurationMs:   e.DurationMs,
+		ExitCode:     e.ExitCode,
+		Success:      e.Success,
+		ErrorCode:    e.ErrorCode,
+		RemotePath:   e.RemotePath,
+		ChangeID:     e.ChangeID,
+		BeforeSha256: e.BeforeSha256,
+		AfterSha256:  e.AfterSha256,
+		Mode:         e.Mode,
+		DiffSha256:   e.DiffSha256,
+		DiffAdded:    e.DiffAdded,
+		DiffRemoved:  e.DiffRemoved,
 	}, false)
 }
 

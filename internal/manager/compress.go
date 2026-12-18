@@ -81,7 +81,8 @@ func collapseConsecutiveDuplicateLines(lines []string) []string {
 	if len(lines) == 0 {
 		return lines
 	}
-	out := make([]string, 0, len(lines))
+	// Output never grows past the input, so reuse the slice backing array.
+	out := lines[:0]
 	prev := lines[0]
 	count := 1
 	flush := func() {
@@ -94,12 +95,13 @@ func collapseConsecutiveDuplicateLines(lines []string) []string {
 		}
 	}
 	for i := 1; i < len(lines); i++ {
-		if lines[i] == prev {
+		cur := lines[i]
+		if cur == prev {
 			count++
 			continue
 		}
 		flush()
-		prev = lines[i]
+		prev = cur
 		count = 1
 	}
 	flush()
@@ -107,7 +109,10 @@ func collapseConsecutiveDuplicateLines(lines []string) []string {
 }
 
 func collapseExcessiveBlankLines(lines []string) []string {
-	out := make([]string, 0, len(lines))
+	if len(lines) == 0 {
+		return lines
+	}
+	out := lines[:0]
 	blanks := 0
 	for _, line := range lines {
 		if strings.TrimSpace(line) == "" {

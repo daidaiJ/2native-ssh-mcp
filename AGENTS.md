@@ -9,6 +9,21 @@ Human-facing docs live in `README.md` and `docs/`; agent-facing API reference is
 
 （无进行中的交接。）
 
+### sshyard-feature-and-perf — done (v1.11.0)
+
+- **来源：** SSHYard 评审吸收（[`docs/topics/sshyard-design-review.md`](docs/topics/sshyard-design-review.md)）+ pprof 热点优化；按用户方向「审批主路径靠 AST/子命令语义，正则只做解析失败兜底」（不再死磕正则）。
+- **已落地：**
+  - **审批闸门升级：** `internal/approval/` 改 `mvdan.cc/sh/v3/syntax` Shell AST 分级（`readonly/low/medium/high/critical/unknown`，结构化展开 `sudo/env/nohup/setsid/nice/stdbuf/time/exec/timeout/command/xargs/eval/sh -c/su -c`、管道、重定向、命令替换；仅解析失败走旧正则兜底）；`approvalExemptPatterns` 最高，`approvalPatterns` 只把低风险抬为 `medium`；`medium` 及以上弹窗；elicitation `decision: once|similar|deny`（兼容 `confirm`，超时按拒绝，只有无 elicitation 或传输失败才 fail-open）；`similar` 仅 `Risk==medium && 合法非根/无通配 scope && MCP 会话`，键含连接+MCP 会话+configGen+connGen+category+scope，仅内存、断连/热重载/重连失效，命中结果带 `approval: accepted-similar`；file-edit 弹窗展示 3 行上下文 unified diff（LCS 250000 上限退化、6000 runes 截断、共用脱敏入口），永不提供 `similar`；审计新增可选 `risk/category/decider/approval/durationMs/outputBytes/diffSha256/diffAdded/diffRemoved`（不记 diff 正文），canonical JSON 改手写固定字段顺序（差分测试保与旧编码逐字节一致，旧链继续可验），审计目录收紧 `0700`。
+  - **执行语义：** 内部包装脚本统一 `sh -s` 下发（登录 Shell fish/csh 不影响），随机前缀在 stderr 打印 `MCP_PGID/MCP_PID` 启动标记并跨 SSH 包/PTY 流式剥离；用户命令在 POSIX `sh` 下执行（bash/zsh 语法需显式 `bash -c`）；exit 0 但无合法标记返回 `COMMAND_START_UNCONFIRMED`（`status: start_unconfirmed`、`executionState: unknown`、`guidance`）。
+  - **辅助 CLI 与体验：** `import-ssh-config`（SSH config 解析升级：引号/转义/`Key=Value`/Match 跳过/Include 深度/多 IdentityFile/token/多跳 ProxyJump/Unsupported；默认预览，`--write --conflict skip|overwrite|rename`，保留 `$global`/未知字段、备份后原子写 `0600`、不导入密码与可执行指令）；`go:embed` 两个 Skill + `install-skill`（只已存在目录、逐级 Lstat 拒绝 symlink、managed marker、冲突不覆盖、原子写）；`hostkey forget`（显式删除 known_hosts 行，`--config-file` 解析主机端口/文件）与主机密钥错误带新旧密钥类型/SHA-256 指纹/文件行号/`nextAction`；堡垒机拒绝标记命中附 `bastionGuidance`。
+  - **SFTP/连接：** 每操作 SFTP 通道池（底层 `*ssh.Client` 粒度：在途 4、空闲 2、60s TTL；幂等操作复用损坏通道重试一次，副作用不自动重试；取消只关借出通道）；新通道被拒/池忙回退共享客户端（上传顺序写，结果 `fallbackShared: true`）；目录传输单次上限 100000 文件；keepalive 以宽限窗口内任意服务器流量判活；热重载/删除/修改连接取消在飞 dial 并校验连接代际；旁路修复 JSON 连接对象 `hostKeyCheck`/`knownHostsFile` 映射遗漏与 `WatchFile` 半写重触发（连续两 tick digest 相同才 reload）。
+  - **性能治理（pprof 热点）：** 手写 canonical JSON + 固定缓冲封哈希、脱敏字节表/快速拒绝、压缩原地复用、ANSI 跳过无匹配段、`strings.Builder`、KV 扫描器。前后：AuditCanonicalHash 8085→1049 ns（2450B/48→448B/2 allocs）、CommandLogAppendChain 13012→5423 ns、AppendBuffered 11151→4053 ns、Compress 624→420 µs、StripANSI 1941→1133 µs、RedactPlain 2042→1172 µs、RedactWithSecrets 4283→2386 µs、BuildPlain 682→476 µs、BuildANSI 2776→1637 µs、BuildRedact 5273→3142 µs、KVScanner 2394→1375 µs。
+- **暂缓/未做：** 流式目录 READDIR 枚举（保留 100000 上限与准确总字节进度，待真实超大目录需求）；审计 `Prepare` 严格模式；上传过滤；Review 自动审核模型；传输失败自动重试；跨主机单次调用仍否决。
+- **验证证据：** `golangci-lint run --timeout 5m ./...` 0 issues；`go vet -tags integration ./...`、`TestStructureGate`、`go test ./skills/` 通过；WSL Ubuntu-22.04（Go 1.27.1）`go test -race ./...` 全绿（`D:/tmp/wsl-unit-final3.log`）；WSL sshd `SSH_MCP_TEST_CONFIG=D:/tmp/wsl-test-config.json go test -tags integration ./internal/manager/ -count=1 -v` 320 PASS / 49.5s（`D:/tmp/int-final3.log`）；MCP stdio + CLI e2e 14 项全过（`D:/tmp/e2e-mcp.log`）；本机 `go test ./...` 仅 `internal/config` Windows ACL 既有失败。
+- **文档：** README / SECURITY / FEATURES / AGENT_GUIDE / HUMAN_GUIDE / DEVELOPMENT 中英同步，skills 两篇、topics 状态与 AGENTS 更新。
+- **发布：** v1.11.0（tag 正文即双语 release notes；不推 `-registry`）。
+- **详情指针：** [`docs/topics/sshyard-design-review.md`](docs/topics/sshyard-design-review.md)、[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)。
+
 ### escaping-optimizations — done
 
 - **已落地：** `execute-command` 的三种命令形态 —— `cmdString`（shell）、`cmdString`+`args[]`（argv，服务端逐参数引用）、`scriptFile`（本地脚本 SFTP 暂存到远端后执行）；`scriptCleanup` / `scriptInterpreter` 接线；lint 接线（`off`/`warn`/`strict`，`strict` 报 `COMMAND_LINT_FAILED`）；连接建立后一次的远端 `base64`/`jq` 探测（`autoProbe` 可关，`list-servers` 显示 `capabilities=`）
@@ -57,4 +72,6 @@ Human-facing docs live in `README.md` and `docs/`; agent-facing API reference is
 
 - [ ] `make check` 本机仍未跑过（未装 `make`）；等价地逐条跑了 `golangci-lint run ./...` + `go test ./...`，CI 的两道门禁与之一致
 - [ ] 后台日志上限的**远端磁盘**效果未做长时间实测（只验证了 64 KiB 上限下日志确实停在 65536 B）
-- [ ] 高延迟链路（>50 ms RTT）下的 SFTP 提速未做真实测量；localhost 基准只能证明没有回退
+- [ ] 高延迟链路（>50 ms RTT）下的 SFTP 提速与通道池收益未做真实测量；localhost 基准只能证明没有回退
+- [ ] 流式目录枚举按评审暂缓（单次 100000 文件上限兜底）；有真实超大目录需求时再按阈值触发实现
+- [ ] macOS/Windows 端到端未在真实客户端逐一验证（CI/本机单测覆盖）

@@ -136,7 +136,7 @@ func (m *Manager) ensureShell(ctx context.Context, ns *namedSession) (*shellSess
 		return nil, err
 	}
 	cfg := m.configSnapshot(ns.connectionKey)
-	sh, err = newShellSession(client, cfg)
+	sh, err = newPOSIXShellSession(client, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -157,6 +157,7 @@ func (m *Manager) ensureShell(ctx context.Context, ns *namedSession) (*shellSess
 
 // RunInSession executes a command in a named session, preserving CWD between calls.
 func (m *Manager) RunInSession(ctx context.Context, sessionName, cmdString, directory string, opts RunOptions) (CommandResult, error) {
+	started := time.Now()
 	m.mu.Lock()
 	ns, ok := m.sessions[sessionName]
 	m.mu.Unlock()
@@ -205,7 +206,13 @@ func (m *Manager) RunInSession(ctx context.Context, sessionName, cmdString, dire
 	}
 
 	result, err := m.runNamedShellCommand(ctx, ns, cmdString, directory, cfg.CommandTemplate, timeout)
-	result, err = m.finalizeCommand(ns.connectionKey, cfg, auditCommand, result, err, opts.Approval)
+	result, err = m.finalizeCommand(ns.connectionKey, cfg, auditCommand, result, err, commandAudit{
+		Approval: opts.Approval,
+		Risk:     opts.Risk,
+		Category: opts.Category,
+		Decider:  opts.Decider,
+		Duration: time.Since(started),
+	})
 	if len(lintFindings) > 0 {
 		result.Lint = lintFindings
 	}

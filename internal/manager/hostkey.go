@@ -96,14 +96,45 @@ func wrapHostKeyCheck(cb ssh.HostKeyCallback, path string, acceptNew bool) ssh.H
 			return err
 		}
 		if len(ke.Want) > 0 {
-			return newToolError(CodeSSHHostKeyMismatch, fmt.Sprintf(
-				"Host key verification failed for %s: remote %s key does not match known_hosts. Remove the stale line from %s, or set \"hostKeyCheck\": \"none\" to disable verification",
-				hostname, key.Type(), path), false)
+			want := ke.Want[0]
+			expectedFile := want.Filename
+			if expectedFile == "" {
+				expectedFile = path
+			}
+			location := expectedFile
+			if want.Line > 0 {
+				location = fmt.Sprintf("%s:%d", expectedFile, want.Line)
+			}
+			oldFP := ssh.FingerprintSHA256(want.Key)
+			newFP := ssh.FingerprintSHA256(key)
+			forget := forgetTargetForHostname(hostname)
+			msg := fmt.Sprintf(
+				"Host key verification failed for %s: remote %s key %s does not match known_hosts (expected %s key %s at %s). Remove the stale line with `2native-ssh-mcp hostkey forget %s`, or set \"hostKeyCheck\": \"none\" to disable verification",
+				hostname, key.Type(), newFP, want.Key.Type(), oldFP, location, forget)
+			return withDetails(newToolError(CodeSSHHostKeyMismatch, msg, false), map[string]any{
+				"host":                hostname,
+				"receivedKeyType":     key.Type(),
+				"receivedFingerprint": newFP,
+				"expectedKeyType":     want.Key.Type(),
+				"expectedFingerprint": oldFP,
+				"knownHostsFile":      expectedFile,
+				"knownHostsLine":      want.Line,
+				"nextAction":          "run: 2native-ssh-mcp hostkey forget " + forget,
+			})
 		}
 		if !acceptNew {
-			return newToolError(CodeSSHHostKeyUnknown, fmt.Sprintf(
-				"Host key for %s (%s) is not in %s. Add it to known_hosts, or set \"hostKeyCheck\": \"accept-new\" to trust and record new hosts",
-				hostname, key.Type(), path), false)
+			fingerprint := ssh.FingerprintSHA256(key)
+			forget := forgetTargetForHostname(hostname)
+			msg := fmt.Sprintf(
+				"Host key for %s (%s key %s) is not in %s. Verify the fingerprint out of band, then add it to known_hosts (or run `2native-ssh-mcp hostkey forget %s` before reconnecting), or set \"hostKeyCheck\": \"accept-new\" to trust and record new hosts",
+				hostname, key.Type(), fingerprint, path, forget)
+			return withDetails(newToolError(CodeSSHHostKeyUnknown, msg, false), map[string]any{
+				"host":                hostname,
+				"receivedKeyType":     key.Type(),
+				"receivedFingerprint": fingerprint,
+				"knownHostsFile":      path,
+				"nextAction":          "verify the fingerprint out of band, then trust it or add it to known_hosts",
+			})
 		}
 		line := knownhosts.Line([]string{hostname}, key) + "\n"
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
@@ -122,4 +153,20 @@ func wrapHostKeyCheck(cb ssh.HostKeyCallback, path string, acceptNew bool) ssh.H
 		}
 		return nil
 	}
+}
+
+// forgetTargetForHostname turns the callback's host:port into the argument
+// for `2native-ssh-mcp hostkey forget` (port 22 is omitted).
+func forgetTargetForHostname(hostname string) string {
+	host, port, err := net.SplitHostPort(hostname)
+	if err != nil {
+		return hostname
+	}
+	if port == "22" {
+		return host
+	}
+	if len(host) > 0 && host[0] == '[' {
+		return host + ":" + port
+	}
+	return host + ":" + port
 }

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -80,6 +79,10 @@ type TransferResult struct {
 	// per-file errors as "<rel path>: <error>".
 	Files  int      `json:"files,omitempty"`
 	Failed []string `json:"failed,omitempty"`
+	// FallbackShared is true when a channel needed for a separate SFTP
+	// session was rejected or unavailable and the transfer continued on the
+	// already-open shared SFTP client (with sequential writes for uploads).
+	FallbackShared bool `json:"fallbackShared,omitempty"`
 	// ConnectionIdentity is populated only when the call omitted
 	// connectionName and the default connection served it, so the agent can
 	// see which host actually received the files.
@@ -162,7 +165,7 @@ func (m *Manager) TransferFile(ctx context.Context, action, localPath, remotePat
 		result, err = m.uploadDirectory(tctx, sftpClient, backing, key, validatedLocal, validatedRemote, cfg, force, progress)
 	case action == "download":
 		if fi, statErr := sftpClient.Stat(validatedRemote); statErr == nil && fi.IsDir() {
-			result, err = m.downloadDirectory(tctx, sftpClient, validatedRemote, validatedLocal, cfg, force, progress)
+			result, err = m.downloadDirectory(tctx, sftpClient, backing, key, validatedRemote, validatedLocal, cfg, force, progress)
 		} else {
 			result, err = m.download(tctx, sftpClient, validatedRemote, validatedLocal, cfg, force, progress)
 		}
@@ -440,29 +443,14 @@ func (m *Manager) uploadDirectory(ctx context.Context, sftpClient *sftp.Client, 
 	localRoot, remoteRoot string, cfg *config.SSHConfig, force bool, progress ProgressFunc) (*TransferResult, error) {
 
 	start := time.Now()
-	var tasks []transferTask
-	var total int64
-	walkErr := filepath.WalkDir(localRoot, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		rel, relErr := filepath.Rel(localRoot, p)
-		if relErr != nil {
-			return relErr
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return infoErr
-		}
-		relSlash := filepath.ToSlash(rel)
-		tasks = append(tasks, transferTask{local: p, remote: remoteRoot + "/" + relSlash, rel: relSlash, size: info.Size()})
-		total += info.Size()
-		return nil
-	})
+	tasks, total, walkErr := collectLocalTransferTasks(ctx, localRoot, remoteRoot, maxDirectoryTransferTasks)
 	if walkErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctxToolError(ctx, CodeOperationTimeout, "File transfer cancelled")
+		}
+		if errors.Is(walkErr, errDirectoryTransferLimit) {
+			return nil, directoryLimitError(true, maxDirectoryTransferTasks)
+		}
 		return nil, newToolError(CodeLocalFileReadFailed,
 			fmt.Sprintf("Failed to walk local directory %s: %v", localRoot, walkErr), false)
 	}
@@ -475,30 +463,42 @@ func (m *Manager) uploadDirectory(ctx context.Context, sftpClient *sftp.Client, 
 		return nil, classifySftpError("upload", localRoot, remoteRoot, err)
 	}
 
+	poolKey := sftpOpPoolKey(key, cfg)
+	var fallback atomic.Bool
 	agg := runDirectoryTransfer(ctx, tasks, cfg.GetSftpFileConcurrency(), total, progress,
 		func(ctx context.Context, t transferTask, prog ProgressFunc) (directoryTransferOutcome, error) {
-			if err := sftpClient.MkdirAll(posixDir(t.remote)); err != nil {
-				return directoryTransferOutcome{}, fmt.Errorf("create remote directory: %w", err)
-			}
-			up, err := m.upload(ctx, sftpClient, client, key, t.local, t.remote, cfg, force, prog)
-			if err != nil {
-				return directoryTransferOutcome{}, err
-			}
-			return directoryTransferOutcome{bytes: up.Bytes, skipped: up.Skipped, resumed: up.Resumed}, nil
+			var outcome directoryTransferOutcome
+			err := m.withSftpOpOrShared(ctx, sftpClient, client, poolKey, cfg, sftpOpSpec{idempotent: false}, &fallback,
+				func(opClient *sftp.Client) error {
+					if err := opClient.MkdirAll(posixDir(t.remote)); err != nil {
+						return fmt.Errorf("create remote directory: %w", err)
+					}
+					up, err := m.upload(ctx, opClient, client, key, t.local, t.remote, cfg, force, prog)
+					if err != nil {
+						return err
+					}
+					if up.FallbackShared {
+						fallback.Store(true)
+					}
+					outcome = directoryTransferOutcome{bytes: up.Bytes, skipped: up.Skipped, resumed: up.Resumed}
+					return nil
+				})
+			return outcome, err
 		})
 
 	elapsed := time.Since(start)
 	res := &TransferResult{
-		Action:       "upload",
-		LocalPath:    localRoot,
-		RemotePath:   remoteRoot,
-		Bytes:        agg.transferred,
-		Elapsed:      elapsed,
-		SpeedBps:     speed(agg.transferred, elapsed),
-		Percent:      percent(agg.done, total),
-		Files:        agg.files,
-		SkippedFiles: agg.skipped,
-		ResumedFiles: agg.resumed,
+		Action:         "upload",
+		LocalPath:      localRoot,
+		RemotePath:     remoteRoot,
+		Bytes:          agg.transferred,
+		Elapsed:        elapsed,
+		SpeedBps:       speed(agg.transferred, elapsed),
+		Percent:        percent(agg.done, total),
+		Files:          agg.files,
+		SkippedFiles:   agg.skipped,
+		ResumedFiles:   agg.resumed,
+		FallbackShared: fallback.Load(),
 	}
 	if len(agg.failed) > 0 {
 		res.Failed = agg.failed
@@ -509,35 +509,20 @@ func (m *Manager) uploadDirectory(ctx context.Context, sftpClient *sftp.Client, 
 // downloadDirectory transfers a remote directory tree to a local directory,
 // mirroring uploadDirectory: per-file download path (temp + atomic rename,
 // dedup), aggregate result, failures collected without aborting.
-func (m *Manager) downloadDirectory(ctx context.Context, sftpClient *sftp.Client,
+func (m *Manager) downloadDirectory(ctx context.Context, sftpClient *sftp.Client, client *ssh.Client, key string,
 	remoteRoot, localRoot string, cfg *config.SSHConfig, force bool, progress ProgressFunc) (*TransferResult, error) {
 
 	start := time.Now()
-	var tasks []transferTask
-	var total int64
-	walker := sftpClient.Walk(remoteRoot)
-	for walker.Step() {
-		if walker.Err() != nil {
-			return nil, newToolError(CodeSFTPError,
-				fmt.Sprintf("Failed to walk remote directory %s: %v", remoteRoot, walker.Err()), true)
+	tasks, total, walkErr := collectRemoteTransferTasks(ctx, sftpClient, remoteRoot, localRoot, maxDirectoryTransferTasks)
+	if walkErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctxToolError(ctx, CodeOperationTimeout, "File transfer cancelled")
 		}
-		path := walker.Path()
-		info := walker.Stat()
-		if info == nil || info.IsDir() {
-			continue
+		if errors.Is(walkErr, errDirectoryTransferLimit) {
+			return nil, directoryLimitError(false, maxDirectoryTransferTasks)
 		}
-		rel := strings.TrimPrefix(path, remoteRoot)
-		rel = strings.TrimPrefix(rel, "/")
-		if rel == "" {
-			continue
-		}
-		tasks = append(tasks, transferTask{
-			local:  filepath.Join(localRoot, filepath.FromSlash(rel)),
-			remote: path,
-			rel:    rel,
-			size:   info.Size(),
-		})
-		total += info.Size()
+		return nil, newToolError(CodeSFTPError,
+			fmt.Sprintf("Failed to walk remote directory %s: %v", remoteRoot, walkErr), true)
 	}
 	if len(tasks) == 0 {
 		return nil, newToolError(CodeSFTPError,
@@ -549,30 +534,39 @@ func (m *Manager) downloadDirectory(ctx context.Context, sftpClient *sftp.Client
 			fmt.Sprintf("Failed to create local directory %s: %v", localRoot, err), false)
 	}
 
+	poolKey := sftpOpPoolKey(key, cfg)
+	var fallback atomic.Bool
 	agg := runDirectoryTransfer(ctx, tasks, cfg.GetSftpFileConcurrency(), total, progress,
 		func(ctx context.Context, t transferTask, prog ProgressFunc) (directoryTransferOutcome, error) {
-			if err := os.MkdirAll(filepath.Dir(t.local), 0o755); err != nil {
-				return directoryTransferOutcome{}, fmt.Errorf("create local directory: %w", err)
-			}
-			down, err := m.download(ctx, sftpClient, t.remote, t.local, cfg, force, prog)
-			if err != nil {
-				return directoryTransferOutcome{}, err
-			}
-			return directoryTransferOutcome{bytes: down.Bytes, skipped: down.Skipped, resumed: down.Resumed}, nil
+			var outcome directoryTransferOutcome
+			err := m.withSftpOpOrShared(ctx, sftpClient, client, poolKey, cfg, sftpOpSpec{idempotent: true}, &fallback,
+				func(opClient *sftp.Client) error {
+					if err := os.MkdirAll(filepath.Dir(t.local), 0o755); err != nil {
+						return fmt.Errorf("create local directory: %w", err)
+					}
+					down, err := m.download(ctx, opClient, t.remote, t.local, cfg, force, prog)
+					if err != nil {
+						return err
+					}
+					outcome = directoryTransferOutcome{bytes: down.Bytes, skipped: down.Skipped, resumed: down.Resumed}
+					return nil
+				})
+			return outcome, err
 		})
 
 	elapsed := time.Since(start)
 	res := &TransferResult{
-		Action:       "download",
-		LocalPath:    localRoot,
-		RemotePath:   remoteRoot,
-		Bytes:        agg.transferred,
-		Elapsed:      elapsed,
-		SpeedBps:     speed(agg.transferred, elapsed),
-		Percent:      percent(agg.done, total),
-		Files:        agg.files,
-		SkippedFiles: agg.skipped,
-		ResumedFiles: agg.resumed,
+		Action:         "download",
+		LocalPath:      localRoot,
+		RemotePath:     remoteRoot,
+		Bytes:          agg.transferred,
+		Elapsed:        elapsed,
+		SpeedBps:       speed(agg.transferred, elapsed),
+		Percent:        percent(agg.done, total),
+		Files:          agg.files,
+		SkippedFiles:   agg.skipped,
+		ResumedFiles:   agg.resumed,
+		FallbackShared: fallback.Load(),
 	}
 	if len(agg.failed) > 0 {
 		res.Failed = agg.failed
@@ -640,7 +634,6 @@ func (m *Manager) acquireSftp(ctx context.Context, client *ssh.Client, key strin
 	sftpClient, err := m.openSftp(ctx, client, cfg, cw)
 	if err != nil {
 		if ctx.Err() != nil {
-			m.Disconnect(key)
 			return nil, client, ctxToolError(ctx, CodeOperationTimeout, "SFTP open timed out")
 		}
 		return nil, client, err
@@ -677,7 +670,7 @@ func (m *Manager) acquireDedicatedSftp(ctx context.Context, key string, cfg *con
 		return e.client, e.ssh, nil
 	}
 	m.mu.Unlock()
-	sshClient, err := m.dial(ctx, key, cfg)
+	sshClient, _, err := m.dial(ctx, key, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -741,6 +734,31 @@ func (m *Manager) releaseSftp(key string, cfg *config.SSHConfig, cw bool, client
 	m.sftpPool[poolKey] = e
 }
 
+// sftpClientOptions builds the pkg/sftp options shared by every SFTP client
+// opened over a connection (transfer, #cw, and per-operation channels).
+func sftpClientOptions(cfg *config.SSHConfig, cw bool) []sftp.ClientOption {
+	var opts []sftp.ClientOption
+	if cw {
+		opts = append(opts, sftp.UseConcurrentWrites(true))
+	}
+	if cfg != nil {
+		// Bound the client's own read/write pipelining by the same
+		// concurrency setting that sizes our copy workers, so a large
+		// file has one in-flight budget instead of two.
+		if cfg.SftpConcurrency > 0 {
+			opts = append(opts, sftp.MaxConcurrentRequestsPerFile(cfg.SftpConcurrency))
+		}
+		if cfg.SftpChunkSize >= 1024 {
+			maxPacket := cfg.SftpChunkSize
+			if maxPacket > maxSftpPacket {
+				maxPacket = maxSftpPacket
+			}
+			opts = append(opts, sftp.MaxPacket(maxPacket))
+		}
+	}
+	return opts
+}
+
 // openSftp opens the SFTP subsystem, bounded by ctx. Concurrent writes are
 // enabled only on the cw client: pkg/sftp may leave holes in a file after a
 // failed concurrent write (pkg/sftp#472), which is acceptable for a fresh
@@ -751,28 +769,20 @@ func (m *Manager) openSftp(ctx context.Context, client *ssh.Client, cfg *config.
 		err    error
 	}
 	ch := make(chan result, 1)
+	var mu sync.Mutex
+	aborted, sent := false, false
 	go func() {
-		var opts []sftp.ClientOption
-		if cw {
-			opts = append(opts, sftp.UseConcurrentWrites(true))
-		}
-		if cfg != nil {
-			// Bound the client's own read/write pipelining by the same
-			// concurrency setting that sizes our copy workers, so a large
-			// file has one in-flight budget instead of two.
-			if cfg.SftpConcurrency > 0 {
-				opts = append(opts, sftp.MaxConcurrentRequestsPerFile(cfg.SftpConcurrency))
+		c, err := sftp.NewClient(client, sftpClientOptions(cfg, cw)...)
+		mu.Lock()
+		defer mu.Unlock()
+		if aborted {
+			if c != nil {
+				_ = c.Close()
 			}
-			if cfg.SftpChunkSize >= 1024 {
-				maxPacket := cfg.SftpChunkSize
-				if maxPacket > maxSftpPacket {
-					maxPacket = maxSftpPacket
-				}
-				opts = append(opts, sftp.MaxPacket(maxPacket))
-			}
+			return
 		}
-		c, err := sftp.NewClient(client, opts...)
 		ch <- result{c, err}
+		sent = true
 	}()
 	select {
 	case r := <-ch:
@@ -780,8 +790,22 @@ func (m *Manager) openSftp(ctx context.Context, client *ssh.Client, cfg *config.
 			return nil, newToolError(CodeSFTPError,
 				fmt.Sprintf("SFTP connection failed: %v", r.err), true)
 		}
+		if ctx.Err() != nil {
+			_ = r.client.Close()
+			return nil, ctxToolError(ctx, CodeOperationTimeout, "SFTP open timed out")
+		}
 		return r.client, nil
 	case <-ctx.Done():
+		mu.Lock()
+		aborted = true
+		wasSent := sent
+		mu.Unlock()
+		if wasSent {
+			r := <-ch
+			if r.client != nil {
+				_ = r.client.Close()
+			}
+		}
 		return nil, ctxToolError(ctx, CodeOperationTimeout, "SFTP open timed out")
 	}
 }
@@ -847,6 +871,7 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 	var done int64
 	resumed := false
 	var resumedFrom int64
+	fallbackShared := false
 
 	// The target is checked with Lstat first: a symlink is rejected instead
 	// of being silently replaced by the atomic rename. An existing regular
@@ -900,25 +925,24 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 					partRO.Close()
 					if match {
 						copyClient := sftpClient
+						copyWorkers := cfg.SftpConcurrency
 						if concurrent {
-							cwClient, cwBacking, cwErr := m.acquireSftp(ctx, client, key, cfg, true)
+							var release func()
+							var cwErr error
+							copyClient, release, fallbackShared, cwErr = m.acquireUploadCopyClient(ctx, client, key, cfg, sftpClient)
 							if cwErr != nil {
 								return nil, cwErr
 							}
-							copyClient = cwClient
-							defer func() {
-								if ctx.Err() == nil {
-									m.releaseSftp(key, cfg, true, cwClient, cwBacking)
-								} else {
-									_ = cwClient.Close()
-								}
-							}()
+							if fallbackShared {
+								copyWorkers = 1
+							}
+							defer release()
 						}
 						_ = copyClient.Chmod(partPath, 0o600)
 						partFile, err := copyClient.OpenFile(partPath, os.O_WRONLY)
 						if err == nil {
 							done, err = copyFile(ctx, localFile, partFile, partSize, total,
-								cfg.SftpConcurrency, chunkSize, offsetProgress(progress, partSize, total))
+								copyWorkers, chunkSize, offsetProgress(progress, partSize, total))
 							partFile.Close()
 							if err != nil {
 								if concurrent {
@@ -956,19 +980,18 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 		copyClient := sftpClient
 		if concurrent {
 			// A dedicated concurrent-writes client; released back to its own pool.
-			cwClient, cwBacking, cwErr := m.acquireSftp(ctx, client, key, cfg, true)
+			var release func()
+			var cwErr error
+			copyClient, release, fallbackShared, cwErr = m.acquireUploadCopyClient(ctx, client, key, cfg, sftpClient)
 			if cwErr != nil {
 				partFile.Close()
+				_ = sftpClient.Remove(partPath)
 				return nil, cwErr
 			}
-			copyClient = cwClient
-			defer func() {
-				if ctx.Err() == nil {
-					m.releaseSftp(key, cfg, true, cwClient, cwBacking)
-				} else {
-					_ = cwClient.Close()
-				}
-			}()
+			if fallbackShared {
+				copyWorkers = 1
+			}
+			defer release()
 		}
 		done, err = copyFile(ctx, localFile, partFile, 0, total, copyWorkers, chunkSize, progress)
 		partFile.Close()
@@ -1035,15 +1058,16 @@ func (m *Manager) upload(ctx context.Context, sftpClient *sftp.Client, client *s
 
 	elapsed := time.Since(start)
 	return &TransferResult{
-		Action:      "upload",
-		LocalPath:   localPath,
-		RemotePath:  remotePath,
-		Bytes:       done,
-		Elapsed:     elapsed,
-		SpeedBps:    speed(done, elapsed),
-		Percent:     percent(done+resumedFrom, total),
-		Resumed:     resumed,
-		ResumedFrom: resumedFrom,
+		Action:         "upload",
+		LocalPath:      localPath,
+		RemotePath:     remotePath,
+		Bytes:          done,
+		Elapsed:        elapsed,
+		SpeedBps:       speed(done, elapsed),
+		Percent:        percent(done+resumedFrom, total),
+		Resumed:        resumed,
+		ResumedFrom:    resumedFrom,
+		FallbackShared: fallbackShared,
 	}, nil
 }
 

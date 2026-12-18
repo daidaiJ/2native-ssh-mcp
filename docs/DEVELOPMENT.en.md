@@ -7,29 +7,35 @@
 ```
 2native-ssh-mcp/
 ├── main.go                        # Entry point: subcommand dispatch (start/stop/status/install…) + stdio/HTTP dual transport
+├── main_import.go / main_skills.go / main_hostkey.go  # Helper CLIs: import-ssh-config / install-skill / hostkey forget
 ├── internal/
-│   ├── config/                    # SSH configuration types, defaults, CLI parsing, ${ENV_VAR} interpolation
-│   ├── approval/                  # Destructive-command classifier (built-in rules + user extensions/exemptions)
-│   ├── sshconfig/                 # ~/.ssh/config parsing (Include, wildcards, first-match-wins)
+│   ├── config/                    # SSH configuration types, defaults, CLI parsing, ${ENV_VAR} interpolation, hot-reload watcher
+│   ├── approval/                  # Approval classification: Shell AST (ast.go/classify.go/paths.go/rules.go/services.go) + regex fallback on parse failure
+│   ├── hostkey/                   # Host key fingerprints and explicit known_hosts cleanup (hostkey forget)
+│   ├── importer/                  # ~/.ssh/config importer (host filter, conflict policy, via chain, atomic write)
+│   ├── sshconfig/                 # ~/.ssh/config parsing (quotes/Key=Value/Match/Include depth/tokens/multi-hop ProxyJump/Unsupported)
 │   ├── logger/                    # stderr logging (doesn't pollute stdio protocol)
 │   ├── manager/                   # Connection management core
 │   │   ├── manager.go             #   Lazy connection, idle keep-alive, path validation, command logging
-│   │   ├── dial.go                #   Authentication (password/private key/agent/Pageant/2FA), proxy (SOCKS5/HTTP/HTTPS), via jump tunnel
-│   │   ├── hostkey.go             #   Host key verification (accept-new/strict/none, known_hosts)
-│   │   ├── exec.go                #   exec mode command execution (timeout/output limits/exit code)
+│   │   ├── dial.go                #   Authentication (password/private key/agent/Pageant/2FA), proxy, via jump tunnel, cancelable in-flight dial
+│   │   ├── hostkey.go             #   Host key verification (accept-new/strict/none, known_hosts; errors carry fingerprint/line)
+│   │   ├── exec.go / startmarker.go # exec mode command execution (sh -s wrapper, PID/PGID startup marker, timeout/output limits/exit code)
 │   │   ├── shell.go               #   shell mode (marker protocol, ANSI cleanup, serial queue)
-│   │   ├── background.go          #   Background tasks (detached exec, log polling, stopping)
+│   │   ├── background.go / background_start.go # Background tasks (detached exec, log polling, bounded log, stopping)
 │   │   ├── session.go             #   Named sessions (CWD preservation, reattachment after disconnect, idle TTL)
-│   │   ├── heartbeat.go           #   Application-level heartbeat (keepalive semantics, in-flight protection)
+│   │   ├── heartbeat.go / traffic.go # Application-level heartbeat (keepalive semantics, traffic liveness, in-flight protection)
 │   │   ├── kbdint.go              #   Keyboard-interactive auth (2FA challenge via MCP elicitation, env fallback)
-│   │   ├── result.go              #   Structured result (exit code, status, ANSI stripping)
+│   │   ├── result.go / bastion.go # Structured result (exit code, status, ANSI stripping) and bastion rejection guidance
 │   │   ├── compress.go            #   Large output head/tail compression
 │   │   ├── redact.go              #   Output redaction
-│   │   ├── sftp.go                #   File transfer (concurrent copying, progress, deduplication, resumable transfer)
+│   │   ├── sftp.go / sftp_op_pool.go / sftp_fallback.go / sftp_directory_limits.go # File transfer (concurrent copy, channel pool/fallback, directory cap, progress, dedup, resume)
 │   │   ├── status.go              #   Remote system status collection (hostname/OS/memory/disk, etc.)
-│   │   └── commandlog.go          #   Audit log (append-only JSONL, SHA-256 hash chain, batched flush, rotation)
+│   │   ├── commandlog.go / audit_canonical.go # Audit log (append-only JSONL, SHA-256 hash chain, hand-written canonical JSON, batched flush, rotation)
+│   │   └── reload.go              #   Config hot reload (connection generation check, cancel in-flight dials, removed-connection cleanup)
 │   ├── daemon/                    # HTTP daemon: PID file, refcount+guest lease, admin endpoints, Windows auto-start
-│   └── tools/                     # MCP tools: list-servers / execute-command / session / file-transfer
+│   └── tools/                     # MCP tools: list-servers / execute-command / session / file-transfer / file-edit
+│                                  # plus approval_gate.go, similar_grants.go, file_diff.go (approval prompts, similar grants, diff previews)
+├── skills/embed.go + install.go   # embedded skills via go:embed + install-skill install/refresh (symlink/ownership/conflict/atomic write)
 ├── SECURITY.en.md                 # Threat model, audit flush policy, tiered hardening (Chinese: SECURITY.md)
 ├── docs/                          # Guides and topic docs (Chinese by default; .en.md is the English version)
 ├── skills/                        # Agent Skills (installation / remote execution strategies)
@@ -90,6 +96,24 @@ go test -tags integration ./internal/manager/ -bench BenchmarkTransfer -benchmem
 | SFTP upload 16 MiB (32KB chunks) | ~52 MB/s |
 | SFTP download 16 MiB (32KB chunks) | ~95 MB/s |
 
+**Before/after pprof optimization** (2026-12-18, same environment, `go test ./internal/manager/ -bench 'BenchmarkOutput|BenchmarkCommandLog|BenchmarkAuditCanonicalHash' -benchmem`, single sampling run):
+
+| Benchmark | Before | After | Change |
+|---|---|---|---|
+| `BenchmarkAuditCanonicalHash` | 8085 ns, 2450 B / 48 allocs | 1049 ns, 448 B / 2 allocs | hand-written fixed-field-order canonical JSON + fixed-buffer hashing |
+| `BenchmarkCommandLogAppendChain` | 13012 ns, 4112 B / 52 allocs | 5423 ns, 2126 B / 7 allocs | buffer reuse, no re-encoding/re-allocation per record |
+| `BenchmarkCommandLogAppendBuffered` | 11151 ns, 4486 B / 51 allocs | 4053 ns, 2500 B / 6 allocs | same |
+| `BenchmarkOutputCompress1MiB` | 624 µs, 632 KB / 19 allocs | 420 µs, 221 KB / 14 allocs | in-place reuse of compression buffer |
+| `BenchmarkOutputStripANSIAnsi1MiB` | 1941 µs, 1.88 MB / 24 allocs | 1133 µs, 1.06 MB / 14 allocs | skip non-matching spans |
+| `BenchmarkOutputRedactPlain1MiB` | 2042 µs, 9.7 KB / 22 allocs | 1172 µs, 5.4 KB / 12 allocs | single-pass byte-table scan and fast rejection |
+| `BenchmarkOutputRedactWithSecrets1MiB` | 4283 µs, 1.08 MB / 45 allocs | 2386 µs, 1.07 MB / 26 allocs | same |
+| `BenchmarkOutputBuildCommandResultPlain1MiB` | 682 µs, 632 KB / 19 allocs | 476 µs, 221 KB / 14 allocs | `strings.Builder` output |
+| `BenchmarkOutputBuildCommandResultANSI1MiB` | 2776 µs, 2.56 MB / 47 allocs | 1637 µs, 1.30 MB / 30 allocs | same |
+| `BenchmarkOutputBuildCommandResultRedact1MiB` | 5273 µs, 1.71 MB / 68 allocs | 3142 µs, 1.29 MB / 45 allocs | same |
+| `BenchmarkOutputRedactKVScanner1MiB` | 2394 µs, 1.07 MB / 25 allocs | 1375 µs, 1.06 MB / 16 allocs | KV scanner walks bytes directly |
+
+Canonical JSON compatibility is guarded by the differential test in `audit_canonical_test.go`: the same record is encoded by the new hand-written encoder and by a legacy `map+encoding/json` reference, asserting byte-for-byte equality. On Go 1.27 (WSL Ubuntu-22.04) that version's `encoding/json` emits a literal U+FFFD for invalid UTF-8, differing from old-chain bytes; the test normalizes only the reference while the **production encoder is unchanged**, so existing hash chains keep verifying.
+
 Notes:
 
 - On localhost, SFTP throughput is dominated by pkg/sftp protocol behavior; `sftpConcurrency`/`sftpChunkSize` pay off on high-latency links
@@ -145,6 +169,19 @@ The run builds from that tag (the packaging script comes from the triggering bra
 - **Background**: e4888a6 (2026-09-04, just before v1.5.0) switched the execute-command success path from `result.Text()` sectioned text to `commandResultJSON`. MCP clients render text content verbatim, and the `stdout` value inside that JSON is a single escaped string (newlines are literal `\n`), so long output gets soft-wrapped into an unreadable block in terminals; the sectioned text from v1.4.1 and earlier is the readable form for both humans and agents.
 - **Decision**: the success path defaults back to `result.Text()`; a per-connection `resultFormat` config was added (`text` default / `json` opt-in, see `SSHConfig.GetResultFormat`). Error paths stay JSON (agents branch on `code`/`message`/`retriable`/`partial`/`replaySafe`); background/session-open info JSON and list-servers are unchanged.
 - **Compatibility**: this is a default behavior change — consumers that depend on the JSON shape can set `"resultFormat": "json"` per connection to restore it.
+
+## Design decision: SSHYard review absorption (2026-12-18)
+
+The review notes live in [docs/topics/sshyard-design-review.md](topics/sshyard-design-review.md); landed details and benchmarks are in [FEATURES.en.md](FEATURES.en.md) sections 5–8. Key trade-offs:
+
+- **The primary approval classifier is the AST**: parsed with `mvdan.cc/sh/v3/syntax` and structurally expanded through subcommands; legacy regexes run only as a parse-failure fallback. Dynamic commands and uncovered syntax grade `unknown` (only `medium` and above prompt). `approvalPatterns` raises low risk to `medium` and never lowers a higher risk.
+- **Similar grants live only in memory per session**: the key includes connection, MCP session, config generation, connection generation, category and scope; disconnect, hot reload or reconnect invalidates them. File edits never offer `similar`. An elicitation timeout counts as deny; fail-open happens only when the client declared no capability or the transport failed.
+- **File-edit diff previews never reach the audit body**: 3-line-context unified diff, LCS cap 250000 with block-diff degradation, truncated at 6000 runes, shared redaction path; the audit records only `diffSha256/diffAdded/diffRemoved`.
+- **Canonical JSON is hand-written with fixed field order**: new fields are omitted when empty/zero, a differential test keeps it byte-identical to the legacy encoder so old hash chains keep verifying, and the audit directory is tightened to `0700`.
+- **Streaming READDIR is deferred for very large trees**: a 100000-file guard per run prevents memory blowups first and keeps accurate total-byte progress and aggregate semantics; revisit as a threshold-triggered mode when a real huge-directory need appears.
+- **SFTP channel pooling is benchmark-gated**: first land "fall back to the shared client when a new channel is refused or the pool is full", then pool per underlying connection (4 in-flight, 2 idle, 60 s TTL, idempotent retry, cancel isolation); `sftpDedicatedConn` keeps its own pool separate. The localhost benchmark only confirms no regression; high-latency (>50 ms RTT) gains still need measurement.
+- **Keepalive uses traffic liveness**: any server traffic in the grace window counts as alive, keeping one probe in flight; hot reload cancels in-flight dials and checks the connection generation before write-back.
+- **Validation matrix (v1.11.0)**: WSL Ubuntu-22.04 (Go 1.27.1) `go test -race ./...` green; `go test -tags integration ./internal/manager/` 320 PASS (50.6 s); `golangci-lint run ./...` 0 issues; `go vet -tags integration ./...` and `TestStructureGate` pass; MCP stdio e2e covers import/skill/hostkey/approval similar/file-edit diff/audit metadata/audit-verify.
 
 ## Design decision: stability and context convergence (2026-10-31)
 

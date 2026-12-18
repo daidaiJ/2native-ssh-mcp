@@ -243,6 +243,31 @@ func (m *Manager) FileRead(ctx context.Context, remotePath, name string) (*FileR
 	}, nil
 }
 
+// ReadRawFileForPreview returns the current raw UTF-8 content of a remote
+// file for approval-preview diff generation. It applies the same connection,
+// path-scope and size limits as file-edit read; callers fall back to a
+// non-diff preview when the file does not exist or cannot be read.
+func (m *Manager) ReadRawFileForPreview(ctx context.Context, remotePath, name string) (string, error) {
+	cfg, key, validated, err := m.resolveFileEditTarget(remotePath, name)
+	if err != nil {
+		return "", err
+	}
+	var data []byte
+	err = m.withEditSftp(ctx, cfg, key, name, func(sc *sftp.Client) error {
+		var rerr error
+		data, _, rerr = readRemoteEditFile(sc, validated)
+		return rerr
+	})
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(data) {
+		return "", newToolError(CodeFileNotUTF8,
+			fmt.Sprintf("Remote file is not valid UTF-8 text (file-edit only handles UTF-8 text): %s", validated), false)
+	}
+	return string(data), nil
+}
+
 func fileEditResult(action string, rec *fileEditRecord, backupPath string, reused bool) *FileEditResult {
 	return &FileEditResult{
 		Action:       action,

@@ -67,14 +67,33 @@ func (m *Manager) initShell(key string, client *ssh.Client, cfg *config.SSHConfi
 	return nil
 }
 
-// newShellSession opens and probes a persistent interactive shell.
+// newShellSession opens and probes a persistent interactive login shell for
+// transportMode "shell". Its syntax is the user's login shell, so scripts
+// sent here must stay POSIX or match commandTemplate; named sessions use
+// newPOSIXShellSession instead.
 func newShellSession(client *ssh.Client, cfg *config.SSHConfig) (*shellSession, error) {
+	return openShellSession(client, cfg, false)
+}
+
+// newPOSIXShellSession opens a persistent POSIX sh shell for named sessions,
+// independent of the login shell's syntax.
+func newPOSIXShellSession(client *ssh.Client, cfg *config.SSHConfig) (*shellSession, error) {
+	return openShellSession(client, cfg, true)
+}
+
+func openShellSession(client *ssh.Client, cfg *config.SSHConfig, posix bool) (*shellSession, error) {
 	session, err := client.NewSession()
 	if err != nil {
 		return nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("Failed to initialize shell transport: %v", err), true)
 	}
-	if err := session.RequestPty("xterm", 80, 24, ssh.TerminalModes{}); err != nil {
+	modes := ssh.TerminalModes{}
+	if posix {
+		// Keep the stdin script stream out of the pty echo so the marker
+		// framing only sees command output.
+		modes[ssh.ECHO] = 0
+	}
+	if err := session.RequestPty("xterm", 80, 24, modes); err != nil {
 		session.Close()
 		return nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("Failed to initialize shell transport: %v", err), true)
@@ -93,7 +112,12 @@ func newShellSession(client *ssh.Client, cfg *config.SSHConfig) (*shellSession, 
 	session.Stdout = pw
 	session.Stderr = pw
 
-	if err := session.Shell(); err != nil {
+	if posix {
+		err = session.Start("sh")
+	} else {
+		err = session.Shell()
+	}
+	if err != nil {
 		session.Close()
 		return nil, newToolError(CodeSSHConnectionFailed,
 			fmt.Sprintf("Failed to initialize shell transport: %v", err), true)
@@ -276,14 +300,20 @@ func stripANSI(s string) string {
 	if strings.IndexByte(s, 0x1b) < 0 {
 		return s // every ANSI sequence starts with ESC
 	}
-	if out, changed := stripSeq(s, matchOSC); changed {
-		s = out
+	// Skip passes whose sequence terminator/introducer is absent; each pass
+	// otherwise walks every ESC byte in the string.
+	if strings.IndexByte(s, ']') >= 0 {
+		if out, changed := stripSeq(s, matchOSC); changed {
+			s = out
+		}
 	}
 	if out, changed := stripSeq(s, matchCSI); changed {
 		s = out
 	}
-	if out, changed := stripSeq(s, matchCharset); changed {
-		s = out
+	if strings.IndexByte(s, '(') >= 0 {
+		if out, changed := stripSeq(s, matchCharset); changed {
+			s = out
+		}
 	}
 	return s
 }
@@ -293,8 +323,9 @@ func stripANSI(s string) string {
 // or 0 for no match. Returns changed=false (and an empty string) when no
 // sequence matched, so callers keep the original without copying.
 func stripSeq(s string, match func(string) int) (string, bool) {
-	var b []byte
+	var b strings.Builder
 	wrote := 0
+	matched := false
 	for i := 0; i < len(s); {
 		j := strings.IndexByte(s[i:], 0x1b)
 		if j < 0 {
@@ -303,20 +334,22 @@ func stripSeq(s string, match func(string) int) (string, bool) {
 		i += j
 		n := match(s[i:])
 		if n > 0 {
-			if b == nil {
-				b = make([]byte, 0, len(s))
+			if !matched {
+				matched = true
+				b.Grow(len(s))
 			}
-			b = append(b, s[wrote:i]...)
+			b.WriteString(s[wrote:i])
 			i += n
 			wrote = i
 			continue
 		}
 		i++
 	}
-	if b == nil {
+	if !matched {
 		return "", false
 	}
-	return string(append(b, s[wrote:]...)), true
+	b.WriteString(s[wrote:])
+	return b.String(), true
 }
 
 // matchOSC returns the length of the OSC sequence \x1b][^\x07\x1b]*(?:\x07 |

@@ -106,7 +106,7 @@ func serveFakeSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			continue
 		}
 		_ = req.Reply(true, nil)
-		_, _ = ch.Write([]byte("auth-ok\n"))
+		_, _ = ch.Write([]byte(fakeMarkerLine(fakeExecStdin(ch)) + "auth-ok\n"))
 		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 		return
 	}

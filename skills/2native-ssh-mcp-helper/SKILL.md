@@ -8,6 +8,8 @@ description: >-
   writing the mcpServers JSON snippet for Cursor / Claude Code / other MCP clients.
 ---
 
+<!-- managed-by: 2native-ssh-mcp skill=2native-ssh-mcp-helper -->
+
 # 2native-ssh-mcp-helper
 
 Interactive wizard for **2native-ssh-mcp** (Go SSH MCP server). Produces a locked `config.json` plus an MCP client snippet. **Never paste passwords into MCP client args** — use env refs in the config file.
@@ -29,6 +31,7 @@ Interactive wizard for **2native-ssh-mcp** (Go SSH MCP server). Produces a locke
    - Prefer a release binary: `2native-ssh-mcp` / `2native-ssh-mcp.exe` on PATH or from [GitHub Releases](https://github.com/daidaiJ/2native-ssh-mcp/releases)
    - Or build: `go build -o 2native-ssh-mcp .` in the repo root
    - Confirm: `2native-ssh-mcp --version`
+   - Optional: `2native-ssh-mcp install-skill --target all --status` shows the embedded skills' status per client (claude/codex/agents); `install-skill --target all` installs or refreshes stale copies into existing client roots only. Never creates `~/.claude` etc., refuses symlinks, never overwrites an unmarked same-name file (`conflict`).
 
 2. **Choose MCP client** (AskQuestion if available)
 
@@ -57,7 +60,9 @@ Interactive wizard for **2native-ssh-mcp** (Go SSH MCP server). Produces a locke
    - Server metadata: `description`, `business`, `aliases`, `notes` for list-servers
    - Jump host, standard OpenSSH bastion: declare the bastion as its own connection (with its own credentials, optional `proxy`), then add `"via": "<bastion-name>"` on the internal host; the target must not also set `proxy`/`socksProxy`. Details: [HUMAN_GUIDE Jump hosts](../../docs/HUMAN_GUIDE.md#跳板机viaopenssh-proxyjump)
    - Bastion with only an interactive menu / no exec: `"transportMode": "shell"` (no SFTP on shell mode); `via` does not apply there
-   - Host key check: `"hostKeyCheck"` — default `accept-new` (records unknown keys, rejects changed ones); use `strict` for fixed hosts, `none` for dynamic IP / frequently reimaged machines. `known_hosts` and its directory are auto-created; override path with `"knownHostsFile"`
+   - Host key check: `"hostKeyCheck"` — default `accept-new` (records unknown keys, rejects changed ones); use `strict` for fixed hosts, `none` for dynamic IP / frequently reimaged machines. `known_hosts` and its directory are auto-created; override path with `"knownHostsFile"`. Both keys work inside the JSON connection object (an earlier mapping omission was fixed). After a legitimate server rekey, run `2native-ssh-mcp hostkey forget <host[:port]> [--config-file config.json]` to remove the stale line explicitly.
+   - Destructive-command gate (optional): `"approvalMode": "ask-destructive"` prompts via MCP elicitation for `medium` risk and above (AST-based classification; regex fallback only on parse failure), with `once|similar|deny` options; `similar` grants are memory-only, session-scoped, and file edits never offer them. `"approvalPatterns"` adds what you consider dangerous (raises low to medium), `"approvalExemptPatterns"` exempts (highest priority). Prompt timeout counts as deny; fail-open only without client elicitation support or on transport failure.
+   - Existing `~/.ssh/config` hosts can be bootstrapped instead of hand-copied: `2native-ssh-mcp import-ssh-config --config-file config.json --host '<pattern>'` previews; add `--write --conflict skip|overwrite|rename` to merge (keeps `$global` and unknown fields, backs up, atomic `0600`; never imports passwords or executable directives; multi-hop `ProxyJump` becomes a `via` chain).
 
 6. **Write config.json**
    - Store outside the repo if it contains secrets; e.g. `~/.config/2native-ssh-mcp/config.json`
@@ -159,7 +164,15 @@ Interactive wizard for **2native-ssh-mcp** (Go SSH MCP server). Produces a locke
 | Stateful shell (exec mode) | `session action=open` → `execute-command` with `sessionName` |
 | File upload/download | `file-transfer` (exec mode only) |
 | Skip config perm check (dev) | `--allow-insecure-config-perms` or `"$global": { "allowInsecureConfigPerms": true }` |
-| Host key verification | `"hostKeyCheck": "accept-new"` (default) / `"strict"` / `"none"`; `"knownHostsFile"` to override path |
+| Host key verification | `"hostKeyCheck": "accept-new"` (default) / `"strict"` / `"none"`; `"knownHostsFile"` to override path; `hostkey forget <host[:port]>` for rekeyed servers |
+| Install/refresh embedded skills | `2native-ssh-mcp install-skill --target claude\|codex\|agents\|all [--status] [--remove]` |
+| Import OpenSSH hosts | `2native-ssh-mcp import-ssh-config [--ssh-config-file <path>] [--config-file <path>] [--host <pattern>...] [--write] [--conflict skip\|overwrite\|rename]` |
+| Approval gate | `"approvalMode": "ask-destructive"`, `"approvalPatterns"`, `"approvalExemptPatterns"` |
+| Result shape | `"resultFormat": "text"` (default) or `"json"`, also settable via `$global.resultFormat` |
+| SFTP tuning | `"sftpConcurrency"`, `"sftpChunkSize"`, `"sftpFileConcurrency"` (default 4), `"sftpVerifyChecksum"`, `"sftpDedicatedConn"` |
+| Background log cap | `"backgroundLogMaxBytes"` (default 8 MiB; `-1` unlimited) |
+| Lint / script staging | `"lintMode": "off"\|"warn"\|"strict"`, `"scriptCleanup"`, `"scriptInterpreter"` |
+| Audit hardening | `"commandLogFlushMs"` (0 = write-through), `"commandLogDir"`, `"commandLogSize"` (0 disables) |
 | HTTP token (non-loopback) | `--http-token` / `SSH_MCP_HTTP_TOKEN` / `"$global": { "httpToken": "..." }` |
 
 ## Pitfalls
@@ -168,6 +181,7 @@ Interactive wizard for **2native-ssh-mcp** (Go SSH MCP server). Produces a locke
 - **Omitting `connectionName` is only valid with a connection named `default`.** There is no silent fallback to the first configured connection: without a `default` connection the call fails with the list of available names. Emphasize this to agents — always pick `connectionName` from `list-servers`.
 - Do not use `--password` in MCP `args` (visible in process list)
 - `transportMode: shell` disables SFTP file-transfer
+- User commands run under POSIX `sh` regardless of the remote login shell — bash/zsh-only syntax needs an explicit `bash -c '...'`; `transportMode: shell` still requires a POSIX-compatible interactive shell
 - Config file must be mode 0600 on Unix or server refuses to start
 - Named sessions require `transportMode: exec` (default)
 - **Local WSL**: SSH to sshd inside the distro (`host: 127.0.0.1`); do not set MCP `"command": "wsl"`. `localPath` is the OS running this binary (Windows paths if the exe is on Windows). If Windows OpenSSH already uses port 22, use another port for WSL sshd. Details: [HUMAN_GUIDE Connecting to local WSL](../../docs/HUMAN_GUIDE.md#connecting-to-local-wsl)

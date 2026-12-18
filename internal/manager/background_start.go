@@ -130,11 +130,18 @@ func (m *Manager) submitBackgroundJob(ctx context.Context, ns *namedSession, opt
 		return true
 	})
 	ns.resetIdleTimer(m)
+	decider := opts.Decider
+	if decider == "" {
+		decider = deciderForApproval(opts.Approval)
+	}
 	m.recordAudit(ns.connectionKey, AuditRecord{
 		Tool:     "execute-command",
 		Command:  "[background] " + auditText,
 		Session:  sessionName,
 		Approval: opts.Approval,
+		Risk:     opts.Risk,
+		Category: opts.Category,
+		Decider:  decider,
 		Success:  true,
 	}, true)
 	m.mu.Lock()

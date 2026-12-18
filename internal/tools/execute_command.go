@@ -69,18 +69,22 @@ func registerExecuteCommand(s *server.MCPServer, m *manager.Manager) {
 		// sees the readable equivalent, so a staged script is judged (and
 		// shown) by its contents, not by its temp path.
 		gateText := req.gateText()
-		proceed, note, approval, decline := wrapWithGate(ctx, s, m, sessionName, connectionName, gateText)
-		if !proceed {
+		gate := wrapWithGate(ctx, s, m, sessionName, connectionName, gateText)
+		if !gate.Proceed {
 			// The command never reached the remote host, but the refusal is
 			// part of the audit trail (success=false, no remote exit).
-			m.RecordRejectedCommand(sessionName, connectionName, gateText, approval)
-			return decline, nil
+			m.RecordRejectedCommand(sessionName, connectionName, gateText, gate.Outcome,
+				string(gate.Assessment.Risk), gate.Assessment.Category, gate.Decider)
+			return gate.Decline, nil
 		}
-		opts.Approval = approval
+		opts.Approval = gate.Outcome
+		opts.Risk = string(gate.Assessment.Risk)
+		opts.Category = gate.Assessment.Category
+		opts.Decider = gate.Decider
 
 		if background {
-			res, err := handleBackgroundCommand(ctx, m, req, id, directory, sessionName, connectionName, approval, idempotencyKey)
-			return appendNote(res, note), err
+			res, err := handleBackgroundCommand(ctx, m, req, id, directory, sessionName, connectionName, gate, idempotencyKey)
+			return appendNote(res, gate.Note), err
 		}
 
 		var result manager.CommandResult
@@ -95,9 +99,9 @@ func registerExecuteCommand(s *server.MCPServer, m *manager.Manager) {
 		cfg := m.ConfigFor(sessionName, connectionName)
 		result.ConnectionIdentity = id
 		if err != nil {
-			return appendNote(errorResultFor(err, result), note), nil
+			return appendNote(errorResultFor(err, result), gate.Note), nil
 		}
-		return appendNote(commandResult(result, cfg), note), nil
+		return appendNote(commandResult(result, cfg), gate.Note), nil
 	})
 }
 
@@ -106,7 +110,7 @@ func registerExecuteCommand(s *server.MCPServer, m *manager.Manager) {
 // log path to poll with session action=read instead of burning a long
 // synchronous timeout. id is the caller's default-route identity, resolved
 // before the throwaway session name below is generated.
-func handleBackgroundCommand(ctx context.Context, m *manager.Manager, req *executeRequest, id manager.ConnectionIdentity, directory, sessionName, connectionName string, approval, idempotencyKey string) (*mcp.CallToolResult, error) {
+func handleBackgroundCommand(ctx context.Context, m *manager.Manager, req *executeRequest, id manager.ConnectionIdentity, directory, sessionName, connectionName string, gate gateResult, idempotencyKey string) (*mcp.CallToolResult, error) {
 	if sessionName == "" {
 		sessionName = randomSessionName()
 	}
@@ -114,7 +118,10 @@ func handleBackgroundCommand(ctx context.Context, m *manager.Manager, req *execu
 		Background:   true,
 		CmdString:    req.execCommand,
 		Directory:    directory,
-		Approval:     approval,
+		Approval:     gate.Outcome,
+		Risk:         string(gate.Assessment.Risk),
+		Category:     gate.Assessment.Category,
+		Decider:      gate.Decider,
 		AuditCommand: req.auditCommand,
 		LintMode:     req.lintMode,
 		Script:       req.script,

@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"2native-ssh-mcp/internal/approval"
 	"2native-ssh-mcp/internal/manager"
 )
 
@@ -39,38 +41,57 @@ func registerFileEdit(s *server.MCPServer, m *manager.Manager) {
 		remotePath, _ := args["remotePath"].(string)
 		connectionName, _ := args["connectionName"].(string)
 		changeID, _ := args["changeId"].(string)
-		approval := manager.ApprovalNone
-		note := ""
-		if action != "read" {
-			preview := fileEditPreview(action, args)
-			proceed, gateNote, outcome, decline := fileEditApprovalGate(ctx, s, m, connectionName, action, remotePath, changeID, preview)
-			if !proceed {
-				m.RecordFileEdit(connectionName, action, remotePath, changeID, "", "", "", outcome, 1, false, "APPROVAL_"+strings.ToUpper(outcome))
-				return decline, nil
-			}
-			approval, note = outcome, gateNote
+		result, gateInfo, err := executeFileEdit(ctx, s, m, action, remotePath, connectionName, changeID, args)
+		if !gateInfo.proceeded {
+			return gateInfo.decline, nil
 		}
-		result, err := runFileEdit(ctx, m, action, args)
-		auditFileEdit(m, connectionName, action, remotePath, approval, result, err)
 		if err != nil {
-			return appendNote(errorResult(err), note), nil
+			return appendNote(errorResult(err), gateInfo.note), nil
 		}
 		raw, _ := marshalResultJSON(result)
-		return appendNote(mcp.NewToolResultText(raw), note), nil
+		return appendNote(mcp.NewToolResultText(raw), gateInfo.note), nil
 	})
 }
 
-func fileEditPreview(action string, args map[string]any) string {
-	switch action {
-	case "write":
-		content, _ := args["content"].(string)
-		return "New content:\n" + content
-	case "replace":
-		oldText, _ := args["oldText"].(string)
-		newText, _ := args["newText"].(string)
-		return "Replace old:\n" + oldText + "\nWith new:\n" + newText
+// fileEditGateInfo carries the approval outcome through the handler so the
+// execution and audit steps stay in one place.
+type fileEditGateInfo struct {
+	proceeded bool
+	note      string
+	outcome   string
+	decider   string
+	risk      string
+	category  string
+	decline   *mcp.CallToolResult
+	stats     *diffStats
+}
+
+func executeFileEdit(ctx context.Context, s *server.MCPServer, m *manager.Manager, action, remotePath, connectionName, changeID string, args map[string]any) (any, fileEditGateInfo, error) {
+	info := fileEditGateInfo{
+		proceeded: true,
+		outcome:   manager.ApprovalNone,
+		decider:   manager.DeciderPolicy,
+		risk:      string(approval.RiskReadonly),
+		category:  "file-read",
 	}
-	return ""
+	if action != "read" {
+		cfg := m.ConfigFor("", connectionName)
+		preview, stats := buildFileEditPreview(ctx, m, cfg, action, connectionName, args)
+		gate := fileEditApprovalGate(ctx, s, m, connectionName, action, remotePath, changeID, preview)
+		info.outcome, info.decider = gate.Outcome, gate.Decider
+		info.risk, info.category = string(gate.Assessment.Risk), gate.Assessment.Category
+		info.note, info.stats = gate.Note, stats
+		if !gate.Proceed {
+			info.proceeded = false
+			info.decline = gate.Decline
+			m.RecordFileEdit(connectionName, fileEditAuditRecord(action, remotePath, changeID, info, 0, nil, manager.CodeApprovalPrefix+strings.ToUpper(gate.Outcome)))
+			return nil, info, nil
+		}
+	}
+	started := time.Now()
+	result, err := runFileEdit(ctx, m, action, args)
+	auditFileEdit(m, connectionName, action, remotePath, info, time.Since(started), result, err)
+	return result, info, err
 }
 
 func runFileEdit(ctx context.Context, m *manager.Manager, action string, args map[string]any) (any, error) {
@@ -97,23 +118,56 @@ func runFileEdit(ctx context.Context, m *manager.Manager, action string, args ma
 	return nil, manager.NewToolError(manager.CodeCommandValidationFailed, "unknown file-edit action", false)
 }
 
-func auditFileEdit(m *manager.Manager, connectionName, action, remotePath, approval string, result any, err error) {
-	if err != nil {
-		te := manager.AsToolError(err)
-		changeID, before, after, mode := "", "", "", ""
-		if te.Details != nil {
-			changeID, _ = te.Details["changeId"].(string)
-			before, _ = te.Details["expectedSha256"].(string)
-		}
-		m.RecordFileEdit(connectionName, action, remotePath, changeID, before, after, mode, approval, 1, false, te.Code)
+func applyDiffStats(rec *manager.FileEditAudit, stats *diffStats) {
+	if stats == nil {
 		return
 	}
+	rec.DiffSha256 = stats.Sha256
+	rec.DiffAdded = stats.Added
+	rec.DiffRemoved = stats.Removed
+}
+
+func fileEditAuditRecord(action, remotePath, changeID string, info fileEditGateInfo, duration time.Duration, stats *diffStats, errorCode string) manager.FileEditAudit {
+	if stats == nil {
+		stats = info.stats
+	}
+	rec := manager.FileEditAudit{
+		Action:     action,
+		RemotePath: remotePath,
+		ChangeID:   changeID,
+		Approval:   info.outcome,
+		Risk:       info.risk,
+		Category:   info.category,
+		Decider:    info.decider,
+		DurationMs: duration.Milliseconds(),
+		Success:    errorCode == "",
+		ErrorCode:  errorCode,
+	}
+	if errorCode != "" {
+		rec.ExitCode = 1
+	}
+	applyDiffStats(&rec, stats)
+	return rec
+}
+
+func auditFileEdit(m *manager.Manager, connectionName, action, remotePath string, info fileEditGateInfo, duration time.Duration, result any, err error) {
+	if err != nil {
+		te := manager.AsToolError(err)
+		rec := fileEditAuditRecord(action, remotePath, "", info, duration, nil, te.Code)
+		if te.Details != nil {
+			rec.ChangeID, _ = te.Details["changeId"].(string)
+			rec.BeforeSha256, _ = te.Details["expectedSha256"].(string)
+		}
+		m.RecordFileEdit(connectionName, rec)
+		return
+	}
+	rec := fileEditAuditRecord(action, remotePath, "", info, duration, nil, "")
 	switch r := result.(type) {
 	case *manager.FileReadResult:
-		m.RecordFileEdit(connectionName, action, r.RemotePath, "", r.Sha256, "", r.Mode, approval, 0, true, "")
+		rec.RemotePath, rec.BeforeSha256, rec.Mode = r.RemotePath, r.Sha256, r.Mode
 	case *manager.FileEditResult:
-		m.RecordFileEdit(connectionName, action, r.RemotePath, r.ChangeID, r.BeforeSha256, r.AfterSha256, r.Mode, approval, 0, true, "")
-	default:
-		m.RecordFileEdit(connectionName, action, remotePath, "", "", "", "", approval, 0, true, "")
+		rec.RemotePath, rec.ChangeID = r.RemotePath, r.ChangeID
+		rec.BeforeSha256, rec.AfterSha256, rec.Mode = r.BeforeSha256, r.AfterSha256, r.Mode
 	}
+	m.RecordFileEdit(connectionName, rec)
 }

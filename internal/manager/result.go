@@ -16,6 +16,9 @@ const (
 	StatusCancelled      = "cancelled"
 	StatusConnectionLost = "connection_lost"
 	StatusOutputLimit    = "output_limit"
+	// StatusStartUnconfirmed means the shell exited without the wrapper's
+	// start marker: the command may never have run.
+	StatusStartUnconfirmed = "start_unconfirmed"
 )
 
 // Execution states tell the caller what the remote side can be assumed to
@@ -50,6 +53,10 @@ type CommandResult struct {
 	// Guidance is the actionable next step for an interrupted command:
 	// check the remote state before retrying instead of replaying blindly.
 	Guidance string `json:"guidance,omitempty"`
+	// BastionGuidance is set when output/SFTP text matched a known
+	// interactive bastion refusal marker (e.g. JumpServer): shell transport
+	// with a commandTemplate or an operator selecting the asset is needed.
+	BastionGuidance string `json:"bastionGuidance,omitempty"`
 	// ReplaySafe is false when the command may have partially executed and
 	// must not be blindly replayed.
 	ReplaySafe bool `json:"replaySafe"`
@@ -133,6 +140,9 @@ func (r CommandResult) Text() string {
 	if r.Guidance != "" {
 		sections = append(sections, "[recovery] "+r.Guidance)
 	}
+	if r.BastionGuidance != "" {
+		sections = append(sections, "[bastion] "+r.BastionGuidance)
+	}
 	return strings.Join(sections, "\n")
 }
 
@@ -150,6 +160,8 @@ func interruptGuidance(status string) (state, guidance string) {
 		return ExecutionStarted, "the call was cancelled and the remote command may still be running; check the remote state before running it again"
 	case StatusConnectionLost:
 		return ExecutionUnknown, "the connection dropped while the command was in flight, so it may never have started, may still be running, or may have finished; verify on the remote host before retrying, and never replay a command that is not safe to run twice"
+	case StatusStartUnconfirmed:
+		return ExecutionUnknown, "the remote shell finished without the start marker from the command wrapper, so the command may not have started; check the remote state before deciding whether to retry"
 	}
 	return "", ""
 }
